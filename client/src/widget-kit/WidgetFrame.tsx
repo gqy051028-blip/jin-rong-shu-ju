@@ -60,12 +60,25 @@ export function WidgetFrame({
   const [size, setSize] = useState<WidgetSize>(measureWidgetSize);
   const [box, setBox] = useState<WidgetBox>(() => ({ width: window.innerWidth, height: window.innerHeight }));
   useEffect(() => {
+    let raf = 0;
     const update = (): void => {
-      setSize(measureWidgetSize());
-      setBox({ width: window.innerWidth, height: window.innerHeight });
+      // Coalesce resize bursts into one frame; only set state on change.
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const nextSize = measureWidgetSize();
+        setSize((prev) => (prev === nextSize ? prev : nextSize));
+        setBox((prev) =>
+          prev.width === window.innerWidth && prev.height === window.innerHeight
+            ? prev
+            : { width: window.innerWidth, height: window.innerHeight },
+        );
+      });
     };
     window.addEventListener("resize", update);
-    return () => window.removeEventListener("resize", update);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", update);
+    };
   }, []);
   return (
     <WidgetArea size={size} box={box}>

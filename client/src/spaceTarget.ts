@@ -37,13 +37,17 @@ export const spaceView: SpaceView = params.get("hatch_view") === "widget" ? "wid
 
 // Which of the widgets declared in space.json (`widgets[].id`) to draw;
 // "default" when the artifact declares none.
+const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const validId = (v: string | null): string | null =>
+  v != null && ID_RE.test(v) ? v : null;
+
 export const widgetId: string | null =
-  spaceView === "widget" ? (params.get("hatch_widget") ?? "default") : null;
+  spaceView === "widget" ? (validId(params.get("hatch_widget")) ?? "default") : null;
 
 // The host's id for this placement. The same widget can be placed several
 // times with different content: key per-placement settings by this id.
 export const widgetInstance: string | null =
-  spaceView === "widget" ? params.get("hatch_instance") : null;
+  spaceView === "widget" ? validId(params.get("hatch_instance")) : null;
 
 export const widgetSize: WidgetSize | null =
   spaceView === "widget"

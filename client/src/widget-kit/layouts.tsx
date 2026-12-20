@@ -636,7 +636,7 @@ export function Gallery({
         }}
       >
         {shown.map((item, index) => (
-          <div key={index} className="widget-column" style={{ gap: 4 }}>
+          <div key={`${item.src}-${index}`} className="widget-column" style={{ gap: 4 }}>
             <Media src={item.src} alt={item.alt} corner="small" style={{ flex: "1 1 0", minHeight: 0 }} />
             {captions ? <span className="widget-caption widget-truncate">{item.caption ?? ""}</span> : null}
           </div>
@@ -734,7 +734,10 @@ export function PhotoWithDetail({
   }, [size, full]);
   if (isCompact(size) && !full) return <>{children}</>;
   // Layouts read their box with margins included, as for a whole widget.
-  const box = { width: inner.width + margin * 2, height: inner.height + marginsY };
+  const box = {
+    width: Math.max(0, inner.width) + margin * 2,
+    height: Math.max(0, inner.height) + marginsY,
+  };
   // Where the photo shows its title, a layout in the detail titled the same
   // leaves the name to the photo; where the photo drops, the title shows.
   const shownTitle = photo.title && photo.src ? photo.title : null;

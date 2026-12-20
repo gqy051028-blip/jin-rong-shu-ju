@@ -330,7 +330,12 @@ export function Rows({ items, compact = false }: { items: readonly ListItem[]; c
     const element = list.current;
     if (!element) return;
     const row = compact ? 29 : 31;
-    const fit = (): void => setRoom(Math.max(1, Math.floor(element.clientHeight / row)));
+    const fit = (): void => {
+      // Hidden/unmeasured container: keep the previous room instead of
+      // collapsing to zero visible rows.
+      if (element.clientHeight <= 0) return;
+      setRoom(Math.max(1, Math.floor(element.clientHeight / row)));
+    };
     fit();
     const observer = new ResizeObserver(fit);
     observer.observe(element);
@@ -400,6 +405,7 @@ export function RelativeTime({ date }: { date: Date | number | string }) {
 export function Action({
   label,
   onPress,
+  onError,
   kind = "primary",
   icon,
   iconOnly = false,
@@ -407,6 +413,9 @@ export function Action({
 }: {
   label: string;
   onPress: () => void | Promise<unknown>;
+  /** Called when onPress throws/rejects; without it the error is logged
+   *  and shown on the button instead of being silently swallowed. */
+  onError?: (error: unknown) => void;
   kind?: "primary" | "secondary";
   icon?: WidgetIcon;
   iconOnly?: boolean;
@@ -414,12 +423,28 @@ export function Action({
   children?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   const press = (): void => {
     if (busy) return;
-    const result = onPress();
+    setFailed(false);
+    let result: void | Promise<unknown>;
+    try {
+      result = onPress();
+    } catch (error) {
+      console.error(`[widget Action "${label}"]`, error);
+      setFailed(true);
+      onError?.(error);
+      return;
+    }
     if (result instanceof Promise) {
       setBusy(true);
-      void result.catch(() => undefined).finally(() => setBusy(false));
+      void result
+        .catch((error: unknown) => {
+          console.error(`[widget Action "${label}"]`, error);
+          setFailed(true);
+          onError?.(error);
+        })
+        .finally(() => setBusy(false));
     }
   };
   return (
@@ -428,8 +453,10 @@ export function Action({
       className="widget-action"
       data-kind={kind}
       data-shape={(icon && iconOnly) || (children !== undefined && typeof children !== "string") ? "circle" : undefined}
-      aria-label={label}
+      aria-label={failed ? `${label}（失败，点击重试）` : label}
       aria-busy={busy}
+      disabled={busy}
+      data-failed={failed || undefined}
       onClick={press}
     >
       {icon ? <Glyph icon={icon} box={iconOnly ? 24 : 20} /> : null}

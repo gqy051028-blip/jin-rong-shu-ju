@@ -24,18 +24,33 @@ const PICKS = ["ANT", "MU", "SNDK", "SPCX", "QQQ", "MSTR"];
 const TREASURY = ["MSTR", "ASST", "XXI", "3350.T", "MARA"];
 const UP = "#12a150";
 const DOWN = "#e5484d";
+// Status semantics, distinct from price direction: open = green on green,
+// alert/important = red on red. Never reuse UP/DOWN crosswise for these.
+const STATUS_OPEN_FG = UP;
+const ALERT_FG = DOWN;
 const AMBER = "#d99a06";
 
 // ---------- formatting ----------
 
 function fmtPrice(v: number | null | undefined, symbol?: string): string {
-  if (v == null) return "—";
+  if (v == null || !Number.isFinite(v)) return "—";
   const digits = symbol === "BTC" ? 0 : v >= 1000 ? 0 : 2;
   return v.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 function fmtPct(v: number | null | undefined): string {
-  if (v == null) return "—";
+  if (v == null || !Number.isFinite(v)) return "—";
   return `${v > 0 ? "+" : ""}${v.toFixed(2)}%`;
+}
+const CURRENCY_SYMBOL: Record<string, string> = {
+  USD: "$", USDT: "$", JPY: "¥", CNY: "¥", HKD: "HK$", EUR: "€", GBP: "£",
+};
+function currencySymbol(code: string | null | undefined): string {
+  if (!code) return "$";
+  return CURRENCY_SYMBOL[code] ?? `${code} `;
+}
+function fmtSigned(v: unknown, unit: string): string {
+  const n = Number(v);
+  return Number.isFinite(n) ? `${n > 0 ? "+" : ""}${n.toFixed(1)}${unit}` : "—";
 }
 function pctColor(v: number | null | undefined): string {
   if (v == null || v === 0) return "var(--dim)";
@@ -61,6 +76,19 @@ function staleSectionLabel(intel: Intel | null, key: string): string | null {
   const at = Date.parse(iso);
   if (!at || Date.now() - at <= 7 * 86400_000) return null;
   return `数据较旧 · 截至 ${fmtBj(iso)} 更新`;
+}
+// Age label for empty sections: shown regardless of age, with the state
+// (confirmed none / search failed / naturally expired) when known.
+function sectionAgeLabel(intel: Intel | null, key: string): string | null {
+  const iso = intel?.section_updated_at?.[key];
+  if (!iso || !Date.parse(iso)) return null;
+  const state = intel?.section_state?.[key];
+  const stateCn =
+    state === "cleared" ? "已确认无后续事件 · "
+    : state === "failed" ? "上次搜索失败，未验证 · "
+    : state === "expired" ? "事件已自然过期 · "
+    : "";
+  return `${stateCn}截至 ${fmtBj(iso)} 更新`;
 }
 
 function etToDate(wall: string): Date | null {
@@ -209,7 +237,7 @@ function HeatTile({ q }: { q: Quote | undefined }) {
       </div>
       <div className="num mt-0.5 text-lg font-bold leading-tight">{fmtPct(q.changePercent)}</div>
       <div className="num text-xs" style={{ color: sub }}>
-        {q.currency === "JPY" ? "¥" : "$"}{fmtPrice(q.price, q.symbol)}
+        {currencySymbol(q.currency)}{fmtPrice(q.price, q.symbol)}
       </div>
       <TileSpark q={q} stroke={strong ? "#ffffff" : pct >= 0 ? UP : DOWN} />
     </div>
@@ -258,13 +286,13 @@ function SignedBars({ rows, unit }: { rows: { name: string; value: number }[]; u
       <BarChart data={rows} layout="vertical" margin={{ top: 4, right: 44, bottom: 4, left: 4 }}>
         <XAxis type="number" hide />
         <YAxis type="category" dataKey="name" width={64} tick={{ fontSize: 13, fill: "var(--text)" }} tickLine={false} axisLine={false} />
-        <Tooltip contentStyle={tooltipStyle} formatter={(v) => [`${Number(v) > 0 ? "+" : ""}${Number(v).toFixed(1)}${unit}`, ""]} />
+        <Tooltip contentStyle={tooltipStyle} formatter={(v) => [fmtSigned(v, unit), ""]} />
         <ReferenceLine x={0} stroke="var(--border)" />
         <Bar dataKey="value" radius={[4, 4, 4, 4]} barSize={18}>
           {rows.map((r) => <Cell key={r.name} fill={r.value >= 0 ? UP : DOWN} />)}
           <LabelList
             dataKey="value" position="right"
-            formatter={(v: unknown) => `${Number(v) > 0 ? "+" : ""}${Number(v).toFixed(1)}${unit}`}
+            formatter={(v: unknown) => fmtSigned(v, unit)}
             style={{ fontSize: 12, fill: "var(--dim)" }}
           />
         </Bar>
@@ -369,7 +397,7 @@ function MarketStrip({ intel }: { intel: Intel | null }) {
             <div className="num text-sm font-medium">{shortDate(d.etDate).replace("月", "/").replace("日", "")}</div>
             <div
               className="mt-0.5 text-xs font-semibold"
-              style={{ color: d.status === "open" ? DOWN : d.status === "early" ? AMBER : "var(--dim)" }}
+              style={{ color: d.status === "open" ? STATUS_OPEN_FG : d.status === "early" ? AMBER : "var(--dim)" }}
             >
               {d.status === "open" ? "开盘" : d.status === "early" ? "提前收" : "休市"}
             </div>
@@ -403,6 +431,15 @@ const RULE_COLOR: Record<Task["ruleKind"], string> = {
 };
 
 function TaskList() {
+  // Minute tick so the now-line and next-run labels advance while open.
+  const [, setMinute] = useState(() => Math.floor(Date.now() / 60_000));
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      const bucket = Math.floor(Date.now() / 60_000);
+      setMinute((prev) => (prev === bucket ? prev : bucket));
+    }, 10_000);
+    return () => window.clearInterval(t);
+  }, []);
   const marks = TASKS.flatMap((t) =>
     t.times.split("·").map((s) => {
       const [h = 0, m = 0] = s.trim().split(":").map(Number);
@@ -418,9 +455,9 @@ function TaskList() {
     <div className="rounded-[var(--radius)] bg-[var(--surface)] px-4 py-4">
       <div className="relative mb-1 h-8" aria-label="一天 24 小时任务分布">
         <div className="absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-[var(--surface-2)]" />
-        {marks.map((mk, i) => (
+        {marks.map((mk) => (
           <span
-            key={i} title={mk.label}
+            key={mk.label} title={mk.label}
             className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--surface)]"
             style={{ left: `${mk.frac * 100}%`, background: mk.color }}
           />
@@ -488,6 +525,7 @@ const CURATED_CAL: CalItem[] = [
   { date: "2027-01-27", timeBj: "", kind: "fed", title: "FOMC 利率决议", detail: "主席凯文·沃什主持，当前利率 4.00%–4.25%", importance: "高", marketTag: null, sourceTitle: null, sourceUrl: null },
 ];
 const CURATED_KEYS: [string, string[]][] = [
+  ["2026-12-21", ["纳斯达克100", "纳指100", "ANT", "调仓"]],
   ["2026-12-23", ["PCE", "GDP", "耐用品", "国内生产总值", "物价指数"]],
   ["2026-12-22", ["消费者信心"]],
   ["2026-12-24", ["初请", "失业金"]],
@@ -506,7 +544,9 @@ function weekLabel(dateStr: string): string {
     (Date.parse(`${monday}T00:00:00Z`) - Date.parse(`${thisMonday}T00:00:00Z`)) / (7 * 86400_000),
   );
   const range = `${shortDate(monday)}–${shortDate(sunday)}`;
-  if (diffWeeks <= 0) return `本周（${range}）`;
+  if (diffWeeks === 0) return `本周（${range}）`;
+  if (diffWeeks === -1) return `上周（${range}）`;
+  if (diffWeeks < -1) return `${range} 当周（已过去）`;
   if (diffWeeks === 1) return `下周（${range}）`;
   return `${range} 当周`;
 }
@@ -516,9 +556,19 @@ const CAL_COLOR: Record<CalKind, string> = {
 };
 
 function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshing: boolean }) {
-  const curatedDates = new Set(CURATED_CAL.map((c) => c.date));
+  // Only curated market-closure entries dedupe intel holidays (an econ or
+  // FOMC item on the same date must not swallow a holiday).
+  const chairName =
+    intel?.fed?.officials.find((o) => /Warsh|沃什/.test(o.name))?.name ?? "凯文·沃什";
+  const curatedHolidayDates = new Set(
+    CURATED_CAL.filter((c) => c.marketTag === "休市" || c.marketTag === "提前收盘").map((c) => c.date),
+  );
   const items: CalItem[] = [
-    ...CURATED_CAL,
+    ...CURATED_CAL.map((c) =>
+      c.kind === "fed"
+        ? { ...c, detail: `主席${chairName}主持，当前利率 ${intel?.fed?.target_range ?? "4.00%–4.25%"}` }
+        : c,
+    ),
     ...(intel?.econ ?? []).flatMap((e) => {
       const bj = etToDate(e.datetime_et);
       const date = bj
@@ -540,12 +590,15 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
       }];
     }),
     ...(intel?.holidays ?? []).flatMap((h) => {
-      if (curatedDates.has(h.date)) return [];
       const bj = h.type === "early_close" ? etToDate(`${h.date} ${h.close_time_et ?? "13:00"}`) : null;
+      // Compare in Beijing dates (curated entries are Beijing-dated);
+      // full closures keep their ET date as the Beijing calendar date.
+      const bjDate = bj
+        ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(bj)
+        : h.date;
+      if (curatedHolidayDates.has(bjDate)) return [];
       return [{
-        date: bj
-          ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(bj)
-          : h.date,
+        date: bjDate,
         timeBj: bj ? (bjFmt.format(bj).split(" ").pop() ?? "") : "",
         kind: "market" as const,
         title: h.type === "early_close" ? `${h.name_cn} · 美股提前收盘` : `${h.name_cn} · 美股休市`,
@@ -571,7 +624,7 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
 
   if (items.length === 0) {
     const stale = (["earnings", "econ", "holidays"] as const)
-      .map((k) => staleSectionLabel(intel, k))
+      .map((k) => sectionAgeLabel(intel, k))
       .find(Boolean);
     return (
       <section className="rounded-[var(--radius)] bg-[var(--surface)] p-4">
@@ -622,7 +675,7 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
                     </span>
                     <span className="font-medium">{it.title}</span>
                     {it.importance === "高" && (
-                      <span className="rounded-full px-2 py-0.5 text-xs font-semibold" style={{ background: "rgba(229,72,77,0.18)", color: UP }}>
+                      <span className="rounded-full px-2 py-0.5 text-xs font-semibold" style={{ background: "rgba(229,72,77,0.18)", color: ALERT_FG }}>
                         重要
                       </span>
                     )}
@@ -638,7 +691,7 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
                           background: it.marketTag === "休市" ? "var(--surface-2)"
                             : it.marketTag === "提前收盘" ? "rgba(217,154,6,0.2)" : "rgba(18,161,80,0.18)",
                           color: it.marketTag === "休市" ? "var(--dim)"
-                            : it.marketTag === "提前收盘" ? AMBER : DOWN,
+                            : it.marketTag === "提前收盘" ? AMBER : STATUS_OPEN_FG,
                         }}
                       >
                         {it.marketTag}
@@ -648,7 +701,7 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
                       className="rounded-full px-2 py-0.5 text-xs font-medium"
                       style={{
                         background: d <= 3 ? "rgba(229,72,77,0.15)" : "var(--surface-2)",
-                        color: d <= 3 ? UP : "var(--dim)",
+                        color: d <= 3 ? ALERT_FG : "var(--dim)",
                       }}
                     >
                       {d === 0 ? "今天" : d === 1 ? "明天" : `${d}天后`}
@@ -716,7 +769,7 @@ function QuoteCard({ q, big = false }: { q: Quote | undefined; big?: boolean }) 
         <span className="num font-bold" style={{ color: pctColor(q.changePercent) }}>{fmtPct(q.changePercent)}</span>
       </div>
       <div className={`num mt-1 font-bold ${big ? "text-4xl" : "text-2xl"}`}>
-        {q.currency === "JPY" ? "¥" : "$"}{fmtPrice(q.price, q.symbol)}
+        {currencySymbol(q.currency)}{fmtPrice(q.price, q.symbol)}
       </div>
       <div className="num mt-1 text-xs text-[var(--dim)]">
         {q.change != null && <>变动 {q.change > 0 ? "+" : ""}{fmtPrice(q.change, q.symbol)} · </>}
@@ -744,7 +797,7 @@ function EtfSection({ intel, refreshing }: { intel: Intel | null; refreshing: bo
     etf.ibit_usd_m != null ? { name: "IBIT", value: etf.ibit_usd_m } : null,
     etf.fbtc_usd_m != null ? { name: "FBTC", value: etf.fbtc_usd_m } : null,
   ].filter((p): p is { name: string; value: number } => p != null);
-  const hist = (etf.history ?? []).map((h) => ({ date: h.date.slice(5), value: h.net_flow_usd_m }));
+  const hist = (etf.history ?? []).map((h) => ({ date: h.date.slice(5), fullDate: h.date, value: h.net_flow_usd_m }));
   return (
     <section className="rounded-[var(--radius)] bg-[var(--surface)] p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -764,10 +817,10 @@ function EtfSection({ intel, refreshing }: { intel: Intel | null; refreshing: bo
           <ResponsiveContainer width="100%" height={130}>
             <BarChart data={hist} margin={{ top: 14, right: 4, bottom: 0, left: 4 }}>
               <XAxis dataKey="date" tick={{ fontSize: 11, fill: "var(--dim)" }} tickLine={false} axisLine={false} />
-              <Tooltip contentStyle={tooltipStyle} formatter={(v) => [`${Number(v) > 0 ? "+" : ""}${Number(v).toFixed(1)}M`, "净流量"]} />
+              <Tooltip contentStyle={tooltipStyle} formatter={(v) => [fmtSigned(v, "M"), "净流量"]} />
               <ReferenceLine y={0} stroke="var(--border)" />
               <Bar dataKey="value" radius={[4, 4, 0, 0]}>
-                {hist.map((h) => <Cell key={h.date} fill={h.value >= 0 ? UP : DOWN} />)}
+                {hist.map((h) => <Cell key={h.fullDate} fill={h.value >= 0 ? UP : DOWN} />)}
               </Bar>
             </BarChart>
           </ResponsiveContainer>
@@ -798,7 +851,7 @@ function TreasurySection({ intel, bySymbol, refreshing }: {
       {rows.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">{refreshing ? "刷新中…" : "暂无数据"}</p>}
       {rows.map((t) => {
         const q = bySymbol.get(t.symbol);
-        const w = t.btc_holdings != null ? Math.max(3, Math.sqrt(t.btc_holdings / max) * 100) : 0;
+        const w = t.btc_holdings != null && Number.isFinite(t.btc_holdings) ? Math.max(3, Math.sqrt(Math.max(0, t.btc_holdings) / Math.max(1, max)) * 100) : 0;
         return (
           <div key={t.symbol} className="border-t border-[var(--border)] py-3 first:border-t-0">
             <div className="flex flex-wrap items-baseline gap-x-2">
@@ -806,7 +859,7 @@ function TreasurySection({ intel, bySymbol, refreshing }: {
               <span>{CN_NAME[t.symbol] ?? ""}</span>
               {q && (
                 <span className="num text-sm text-[var(--dim)]">
-                  {q.currency === "JPY" ? "¥" : "$"}{fmtPrice(q.price, t.symbol)}{" "}
+                  {currencySymbol(q.currency)}{fmtPrice(q.price, t.symbol)}{" "}
                   <span style={{ color: pctColor(q.changePercent) }}>{fmtPct(q.changePercent)}</span>
                 </span>
               )}
@@ -863,7 +916,7 @@ function FedSection({ intel, refreshing }: { intel: Intel | null; refreshing: bo
         <div className="mt-4">
           <div className="mb-2 text-sm font-medium">市场预期概率（下次会议）</div>
           {exps.map((e) => (
-            <div key={e.label_cn} className="mb-2 flex items-center gap-3">
+            <div key={`${e.label_cn}-${e.prob}`} className="mb-2 flex items-center gap-3">
               <span className="w-28 shrink-0 text-sm">{e.label_cn}</span>
               <div className="h-4 flex-1 overflow-hidden rounded-full bg-[var(--surface-2)]">
                 <div className="h-full rounded-full" style={{ width: `${Math.min(100, Math.max(0, e.prob))}%`, background: "#ff8a2a" }} />

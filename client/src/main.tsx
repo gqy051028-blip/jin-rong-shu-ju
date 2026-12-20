@@ -7,6 +7,7 @@ import "./theme.css";
 // Before rendering: stamps the device target on <html> (see spaceTarget.ts).
 import { spaceView } from "./spaceTarget";
 import { Widget } from "./Widget";
+import { ErrorBoundary } from "./ErrorBoundary";
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {
@@ -27,7 +28,9 @@ createRoot(rootEl).render(
   <StrictMode>
     <QueryClientProvider client={spaceQueryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
-        {spaceView === "widget" ? <Widget /> : <App />}
+        <ErrorBoundary>
+          {spaceView === "widget" ? <Widget /> : <App />}
+        </ErrorBoundary>
       </div>
     </QueryClientProvider>
   </StrictMode>,

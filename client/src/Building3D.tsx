@@ -160,6 +160,9 @@ function screenPlane(w: number, h: number, tex: THREE.Texture): THREE.Mesh {
   return mesh;
 }
 
+// Module-level caches shared by every box() in the scene. The scene
+// cleanup disposes their contents AND clears both maps, so a remount
+// (incl. StrictMode double-mount) never reuses disposed resources.
 const boxGeoCache = new Map<string, THREE.BoxGeometry>();
 const boxMatCache = new Map<string, THREE.MeshStandardMaterial>();
 function box(
@@ -2174,9 +2177,14 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
           }
         });
       });
+      // Include cache entries not currently in the scene graph.
+      boxGeoCache.forEach((g) => geometries.add(g));
+      boxMatCache.forEach((m) => materials.add(m));
       textures.forEach((t) => t.dispose());
       materials.forEach((m) => m.dispose());
       geometries.forEach((g) => g.dispose());
+      boxGeoCache.clear();
+      boxMatCache.clear();
       renderer.dispose();
       mount.removeChild(renderer.domElement);
     };

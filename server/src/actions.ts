@@ -67,6 +67,7 @@ const INTEL_SECTIONS = [
 export const intelSchema = z.object({
   partial_failed: z.array(z.string()).default([]).describe("Search groups that failed in the last refresh; set by the server, extraction leaves empty"),
   section_updated_at: z.record(z.string(), z.string()).default({}).describe("Per-section last-fresh-data ISO timestamps; set by the server on save, extraction leaves empty"),
+  section_state: z.record(z.string(), z.string()).default({}).describe("Per-section state from last save: fresh/cleared/failed/stale/expired; set by the server, extraction leaves empty"),
   cleared: z.array(z.enum(INTEL_SECTIONS)).default([]).describe("Sections the snippets EXPLICITLY state are withdrawn/no longer applicable (e.g. a fund discontinued); empty in almost all cases — missing data is NOT cleared"),
   etf: z
     .object({
@@ -505,7 +506,11 @@ interface SearchHit { title: string; url: string; source: string; snippet: strin
 // bounded concurrency (below), the 30-min intel throttle preventing rapid
 // re-fires, and tracking abandoned searches here until they settle so the
 // load is at least visible in logs instead of silent.
-const abandonedSearches = new Map<string, number>();
+// Keyed by incrementing request id, not label: two overlapping refreshes
+// can abandon the same label, and label-keying would let one settle
+// delete the other's tracking entry.
+const abandonedSearches = new Map<number, { label: string; at: number }>();
+let abandonedSeq = 0;
 
 // One search group with its own timeout, so a slow group degrades to
 // partial_failed instead of eating the inference budget. Top 4 hits,
@@ -519,15 +524,16 @@ async function searchGroup(
     search,
     new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        abandonedSearches.set(label, Date.now());
+        const id = ++abandonedSeq;
+        abandonedSearches.set(id, { label, at: Date.now() });
         console.warn(
           `[intel] search "${label}" timed out after ${SEARCH_TIMEOUT_MS}ms; ` +
           `underlying request not cancellable, ${abandonedSearches.size} abandoned in flight`,
         );
         // Drop the tracking entry (and swallow late errors) once it settles.
         search.then(
-          () => abandonedSearches.delete(label),
-          () => abandonedSearches.delete(label),
+          () => abandonedSearches.delete(id),
+          () => abandonedSearches.delete(id),
         );
         reject(new Error(`${label} 搜索超时`));
       }, SEARCH_TIMEOUT_MS);
@@ -649,7 +655,7 @@ function refreshIntel(ctx: Ctx) {
         Math.max(30, Math.floor((INTEL_BUDGET_MS - elapsedMs - INTEL_RESERVE_MS) / 1000)),
       );
       const extracted = await ctx.inference.complete(prompt, { schema: intelSchema, timeout_secs: inferenceSecs });
-      return { ...extracted, partial_failed: failedLabels, section_updated_at: {} };
+      return { ...extracted, partial_failed: failedLabels, section_updated_at: {}, section_state: {} };
     },
     save: async (data) => {
       // Merge per section (and per item/field where a section is a set):
@@ -764,6 +770,7 @@ function refreshIntel(ctx: Ctx) {
         merged = {
           partial_failed: data.partial_failed,
           section_updated_at: {},
+          section_state: {},
           cleared: [],
           etf,
           fear_greed:
@@ -800,14 +807,55 @@ function refreshIntel(ctx: Ctx) {
         risks: merged.risks.length > 0,
         holidays: merged.holidays.length > 0,
       };
+      // Stamps survive even when a section ends up empty (all events pruned
+      // or explicitly cleared): the last-verified time is exactly what the
+      // UI needs to age an empty section instead of losing track of it.
       merged.section_updated_at = Object.fromEntries(
-        INTEL_SECTIONS.flatMap((key) =>
-          sectionHasData[key]
-            ? [[key, freshSections[key] || clearedSections.includes(key)
-                ? nowIso
-                : prevSectionAt[key] ?? prevStamp]]
-            : [],
-        ),
+        INTEL_SECTIONS.flatMap((key) => {
+          const stamp = freshSections[key] || clearedSections.includes(key)
+            ? nowIso
+            : prevSectionAt[key] ?? (sectionHasData[key] ? prevStamp : undefined);
+          return stamp ? [[key, stamp]] : [];
+        }),
+      );
+      // Distinguish why a section looks the way it does: fresh data,
+      // explicitly cleared, its search failed, retained-but-unverified
+      // (stale), or naturally expired (had data, all of it pruned as past).
+      const SECTION_SEARCH_LABELS: Record<(typeof INTEL_SECTIONS)[number], string[]> = {
+        etf: ["ETF资金流"],
+        fear_greed: ["恐惧贪婪指数"],
+        treasury: ["财库公司持仓"],
+        earnings: ["财报日期"],
+        econ: ["经济数据日历"],
+        fed: ["美联储利率与FOMC", "美联储资产负债表", "美联储官员表态"],
+        risks: ["全球央行紧缩", "美元日元", "霍尔木兹油价", "AI债务信用"],
+        holidays: ["美股休市日历"],
+      };
+      const prevHadData: Record<(typeof INTEL_SECTIONS)[number], boolean> = {
+        etf: prev?.etf != null,
+        fear_greed: prev?.fear_greed != null,
+        treasury: (prev?.treasury.length ?? 0) > 0,
+        earnings: (prev?.earnings.length ?? 0) > 0,
+        econ: (prev?.econ.length ?? 0) > 0,
+        fed: prev?.fed != null,
+        risks: (prev?.risks.length ?? 0) > 0,
+        holidays: (prev?.holidays.length ?? 0) > 0,
+      };
+      merged.section_state = Object.fromEntries(
+        INTEL_SECTIONS.map((key) => [
+          key,
+          freshSections[key]
+            ? "fresh"
+            : clearedSections.includes(key)
+              ? "cleared"
+              : SECTION_SEARCH_LABELS[key].some((l) => data.partial_failed.includes(l))
+                ? "failed"
+                : sectionHasData[key]
+                  ? "stale"
+                  : prevHadData[key]
+                    ? "expired"
+                    : "stale",
+        ]),
       );
       merged.cleared = [];
       const row = {
