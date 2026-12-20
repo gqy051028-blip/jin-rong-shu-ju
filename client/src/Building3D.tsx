@@ -41,8 +41,9 @@ export interface ScreenData {
   sourceLine: string;
 }
 
-// Data screens redraw in place when ScreenData changes; the scene itself
-// only rebuilds on day/night switch, so characters/camera never reset.
+// Data screens redraw in place when ScreenData changes; day/night switches
+// update lights/fog/themed materials in place. The scene is built once, so
+// characters/camera never reset.
 type DrawScreen = (g: CanvasRenderingContext2D, s: ScreenData) => void;
 type RegisterTexture = (tex: THREE.CanvasTexture, draw: DrawScreen) => THREE.CanvasTexture;
 
@@ -765,13 +766,39 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
   const screenRef = useRef(screen);
   screenRef.current = screen;
   const redrawRef = useRef<{ tex: THREE.CanvasTexture; draw: DrawScreen }[]>([]);
-  // Data changes only repaint the screen textures (below); the scene
-  // rebuilds solely on day/night switch.
-  const screenKey = JSON.stringify(screen);
+  const dayRef = useRef(day);
+  dayRef.current = day;
+  const applyThemeRef = useRef<((d: boolean) => void) | null>(null);
+  // Lightweight change key from the fields the screens actually draw,
+  // instead of serializing the whole ScreenData object every render.
+  const screenKey = [
+    screen.btcPrice, screen.btcPct, screen.btcUp, screen.ethLine, screen.fgLine,
+    screen.vaultLine, screen.fedRate, screen.fedLine, screen.calendarLine,
+    screen.qqqLine, screen.nextEventLine, screen.tasksLine, screen.sourceLine,
+    screen.spark.join(","),
+    screen.tiles.map((t) => `${t.symbol}:${t.pctText}`).join(","),
+  ].join("|");
 
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
+    // Build once with the initial theme; later day/night switches run the
+    // registered updaters in place (no WebGL scene rebuild).
+    const day = dayRef.current;
+    let themeDay = day;
+    const themeUpdaters: ((d: boolean) => void)[] = [];
+    const onTheme = (fn: (d: boolean) => void) => { themeUpdaters.push(fn); };
+    // Give a mesh its own material clone (box() materials are cached/shared)
+    // and recolor it on theme switch.
+    const themedColor = (mesh: THREE.Mesh, dayColor: number, nightColor: number) => {
+      const m = (mesh.material as THREE.MeshStandardMaterial).clone();
+      mesh.material = m;
+      onTheme((d) => m.color.setHex(d ? dayColor : nightColor));
+    };
+    applyThemeRef.current = (d) => {
+      themeDay = d;
+      for (const fn of themeUpdaters) fn(d);
+    };
     const redrawables: { tex: THREE.CanvasTexture; draw: DrawScreen }[] = [];
     const register: RegisterTexture = (tex, draw) => {
       redrawables.push({ tex, draw });
@@ -793,12 +820,24 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.fog = new THREE.Fog(day ? 0xdcecf8 : 0x050b1a, 34, 78);
+    const fog = new THREE.Fog(day ? 0xdcecf8 : 0x050b1a, 34, 78);
+    scene.fog = fog;
+    onTheme((d) => fog.color.setHex(d ? 0xdcecf8 : 0x050b1a));
     const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 160);
 
     // lights
-    scene.add(new THREE.HemisphereLight(day ? 0xeaf4ff : 0x8fb4ff, day ? 0x9db8d6 : 0x0a1428, day ? 1.55 : 1.05));
+    const hemi = new THREE.HemisphereLight(day ? 0xeaf4ff : 0x8fb4ff, day ? 0x9db8d6 : 0x0a1428, day ? 1.55 : 1.05);
+    scene.add(hemi);
+    onTheme((d) => {
+      hemi.color.setHex(d ? 0xeaf4ff : 0x8fb4ff);
+      hemi.groundColor.setHex(d ? 0x9db8d6 : 0x0a1428);
+      hemi.intensity = d ? 1.55 : 1.05;
+    });
     const moon = new THREE.DirectionalLight(day ? 0xfff2d8 : 0xcfe2ff, day ? 2.1 : 1.5);
+    onTheme((d) => {
+      moon.color.setHex(d ? 0xfff2d8 : 0xcfe2ff);
+      moon.intensity = d ? 2.1 : 1.5;
+    });
     moon.position.set(10, 18, 12);
     moon.castShadow = true;
     moon.shadow.mapSize.set(1024, 1024);
@@ -811,6 +850,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     moon.shadow.normalBias = 0.04;
     scene.add(moon);
     const fill = new THREE.DirectionalLight(0x4f8ff7, day ? 0.55 : 0.35);
+    onTheme((d) => { fill.intensity = d ? 0.55 : 0.35; });
     fill.position.set(-12, 8, 14);
     scene.add(fill);
     [1.9, 4.8, 7.7, 10.55].forEach((y) => {
@@ -828,7 +868,9 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     ground.position.y = -0.32;
     ground.receiveShadow = true;
     scene.add(ground);
+    themedColor(ground, 0xb9cfe4, 0x07142c);
     const plaza = box(15.5, 0.3, 10.4, day ? 0x8fb0d4 : 0x0a1e40, { rough: 0.95 });
+    themedColor(plaza, 0x8fb0d4, 0x0a1e40);
     place(plaza, 0, -0.16, 1.0);
     scene.add(plaza);
 
@@ -989,27 +1031,43 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       g.fillStyle = grad;
       g.fillRect(0, 0, 64, 64);
     });
-    if (!day) scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({
+    const stars = new THREE.Points(starGeo, new THREE.PointsMaterial({
       size: 0.55, map: starTex, transparent: true, depthWrite: false, color: 0xcfe2ff,
-    })));
+    }));
+    stars.visible = !day;
+    scene.add(stars);
+    onTheme((d) => { stars.visible = !d; });
     const moonBall = new THREE.Mesh(
       new THREE.SphereGeometry(1.5, 20, 16),
       new THREE.MeshBasicMaterial({ color: day ? 0xffd76a : 0xf4ecd2 }),
     );
     moonBall.position.set(19, 15.5, -30);
     scene.add(moonBall);
+    themedColor(moonBall, 0xffd76a, 0xf4ecd2);
 
-    const towerTex = canvasTexture(128, 256, (g) => {
-      g.fillStyle = day ? "#9db9d9" : "#071228";
+    // Fixed window pattern so a theme switch recolors the same towers
+    // instead of reshuffling lit windows.
+    const towerWindows = Array.from({ length: 14 * 5 }, () => ({
+      lit: Math.random() > 0.45,
+      warm: Math.random() > 0.3,
+    }));
+    const drawTowers = (g: CanvasRenderingContext2D, d: boolean) => {
+      g.fillStyle = d ? "#9db9d9" : "#071228";
       g.fillRect(0, 0, 128, 256);
       for (let r = 0; r < 14; r++) {
         for (let c = 0; c < 5; c++) {
-          if (Math.random() > 0.45) {
-            g.fillStyle = day ? "rgba(230,242,255,0.85)" : Math.random() > 0.3 ? "rgba(240,185,11,0.9)" : "rgba(147,197,253,0.9)";
+          const win = towerWindows[r * 5 + c];
+          if (win?.lit) {
+            g.fillStyle = d ? "rgba(230,242,255,0.85)" : win.warm ? "rgba(240,185,11,0.9)" : "rgba(147,197,253,0.9)";
             g.fillRect(12 + c * 24, 14 + r * 17, 12, 9);
           }
         }
       }
+    };
+    const towerTex = canvasTexture(128, 256, (g) => drawTowers(g, day));
+    onTheme((d) => {
+      const g = (towerTex.image as HTMLCanvasElement).getContext("2d");
+      if (g) { drawTowers(g, d); towerTex.needsUpdate = true; }
     });
     [[-17, 4.6, -18, 4.5, 9.6], [17.5, 3.8, -17, 5, 8], [-22, 3, -12, 4, 6.4], [22.5, 2.6, -11, 4, 5.6], [-13, 2.4, -21, 4, 5.2], [13.5, 2.6, -22, 4.4, 5.6]].forEach(
       ([x = 0, y = 0, z = 0, w = 4, h = 8]) => {
@@ -1035,16 +1093,26 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     (Object.keys(FLOOR_BASE) as ("1F" | "2F" | "3F" | "4F")[]).forEach((f) => {
       const base = FLOOR_BASE[f];
       // floor slab + orange edge light
-      building.add(place(box(15.9, 0.28, 4.9, SLAB), 0, base - 0.14, -0.22));
-      building.add(place(box(15.5, 0.04, 5.0, day ? 0xe8f0fa : 0x1d4076, { rough: 0.9 }), 0, base + 0.02, -0.1));
+      const slab = box(15.9, 0.28, 4.9, SLAB);
+      themedColor(slab, 0xb9cfe8, 0x16305c);
+      building.add(place(slab, 0, base - 0.14, -0.22));
+      const floorTop = box(15.5, 0.04, 5.0, day ? 0xe8f0fa : 0x1d4076, { rough: 0.9 });
+      themedColor(floorTop, 0xe8f0fa, 0x1d4076);
+      building.add(place(floorTop, 0, base + 0.02, -0.1));
       const strip = box(15.9, 0.07, 0.07, 0xff8a2a, { emissive: 0xff8a2a, emissiveIntensity: 1.8 });
       strip.castShadow = false;
       building.add(place(strip, 0, base - 0.05, 1.93));
       // back wall
-      building.add(place(box(15.6, 3.05, 0.18, WALL), 0, base + 1.52, -2.25));
+      const backWall = box(15.6, 3.05, 0.18, WALL);
+      themedColor(backWall, 0xd7e5f4, 0x16335f);
+      building.add(place(backWall, 0, base + 1.52, -2.25));
       // left wall (full) + right wall (back half, cutaway)
-      building.add(place(box(0.18, 3.05, 5.0, day ? 0xc9daf0 : 0x0d2148), -7.75, base + 1.52, -0.15));
-      building.add(place(box(0.18, 3.05, 2.6, day ? 0xc9daf0 : 0x0d2148), 7.75, base + 1.52, -1.05));
+      const leftWall = box(0.18, 3.05, 5.0, day ? 0xc9daf0 : 0x0d2148);
+      themedColor(leftWall, 0xc9daf0, 0x0d2148);
+      building.add(place(leftWall, -7.75, base + 1.52, -0.15));
+      const rightWall = box(0.18, 3.05, 2.6, day ? 0xc9daf0 : 0x0d2148);
+      themedColor(rightWall, 0xc9daf0, 0x0d2148);
+      building.add(place(rightWall, 7.75, base + 1.52, -1.05));
       // glass front + mullions
       const glass = new THREE.Mesh(new THREE.PlaneGeometry(15.5, 2.95), glassMat);
       glass.position.set(0, base + 1.52, 2.1);
@@ -1059,19 +1127,25 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       building.add(place(ceil, 0, base + 2.92, 0.4));
     });
     // roof
-    building.add(place(box(15.9, 0.3, 5.1, SLAB), 0, 13.05, -0.15));
+    const roof = box(15.9, 0.3, 5.1, SLAB);
+    themedColor(roof, 0xb9cfe8, 0x16305c);
+    building.add(place(roof, 0, 13.05, -0.15));
     const roofStrip = box(15.9, 0.07, 0.07, 0xff8a2a, { emissive: 0xff8a2a, emissiveIntensity: 1.8 });
     roofStrip.castShadow = false;
     building.add(place(roofStrip, 0, 13.16, 2.35));
     let signShift = shiftLabel();
     const drawSign = (g: CanvasRenderingContext2D) => {
       g.clearRect(0, 0, 1024, 128);
-      g.fillStyle = day ? "#12233f" : "#ffffff";
+      g.fillStyle = themeDay ? "#12233f" : "#ffffff";
       fitLine(g, "金融指挥大楼", 10, 88, 530, { size: 76, weight: 800 });
-      g.fillStyle = day ? "#4d6488" : "#93a7c9";
+      g.fillStyle = themeDay ? "#4d6488" : "#93a7c9";
       fitLine(g, signShift, 560, 84, 454, { size: 44, weight: 500 });
     };
     const signTex = canvasTexture(1024, 128, drawSign);
+    onTheme(() => {
+      const g = (signTex.image as HTMLCanvasElement).getContext("2d");
+      if (g) { drawSign(g); signTex.needsUpdate = true; }
+    });
     // Keep the sign in step with the viewer's clock (check every 30s).
     const signTimer = window.setInterval(() => {
       const next = shiftLabel();
@@ -1796,6 +1870,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
 
     // ---------- animation ----------
     const clock = new THREE.Clock();
+    const bubbleStyleCache = new Map<string, { x: number; y: number; opacity: string; pointerEvents: string; zIndex: string }>();
     let raf = 0;
     let elapsed = 0;
     const headWorld = new THREE.Vector3();
@@ -1988,7 +2063,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       // project bubbles, then de-overlap so labels never stack
       const w = mount.clientWidth;
       const h = mount.clientHeight;
-      const placed: { btn: HTMLButtonElement; x: number; y: number; bw: number; bh: number; behind: boolean; expanded: boolean; z: number }[] = [];
+      const placed: { id: string; btn: HTMLButtonElement; x: number; y: number; bw: number; bh: number; behind: boolean; expanded: boolean; z: number }[] = [];
       for (const c of chars) {
         const btn = bubbleRefs.current.get(c.input.id);
         if (!btn) continue;
@@ -2000,7 +2075,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
         const half = bw / 2 + 4;
         const x = THREE.MathUtils.clamp((projected.x * 0.5 + 0.5) * w, half, Math.max(half, w - half));
         const y = Math.max(30, (-projected.y * 0.5 + 0.5) * h - 14);
-        placed.push({ btn, x, y, bw, bh, behind, expanded: btn.dataset.expanded === "1", z: projected.z });
+        placed.push({ id: c.input.id, btn, x, y, bw, bh, behind, expanded: btn.dataset.expanded === "1", z: projected.z });
       }
       for (let iter = 0; iter < 6; iter++) {
           for (let i = 0; i < placed.length; i++) {
@@ -2023,10 +2098,21 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
           }
       }
       for (const p of placed) {
-        p.btn.style.transform = `translate(-50%, -100%) translate(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px)`;
-        p.btn.style.opacity = p.behind ? "0" : p.expanded ? "1" : curFloor === "all" ? "0.5" : "0.88";
-        p.btn.style.pointerEvents = p.behind ? "none" : "";
-        p.btn.style.zIndex = String(20 + Math.round((1 - p.z) * 10));
+        // Write DOM styles only when the rounded value actually changed,
+        // instead of every frame for every bubble.
+        const rx = Math.round(p.x);
+        const ry = Math.round(p.y);
+        const opacity = p.behind ? "0" : p.expanded ? "1" : curFloor === "all" ? "0.5" : "0.88";
+        const pointerEvents = p.behind ? "none" : "";
+        const zIndex = String(20 + Math.round((1 - p.z) * 10));
+        const prev = bubbleStyleCache.get(p.id);
+        if (!prev || prev.x !== rx || prev.y !== ry) {
+          p.btn.style.transform = `translate(-50%, -100%) translate(${rx}px, ${ry}px)`;
+        }
+        if (!prev || prev.opacity !== opacity) p.btn.style.opacity = opacity;
+        if (!prev || prev.pointerEvents !== pointerEvents) p.btn.style.pointerEvents = pointerEvents;
+        if (!prev || prev.zIndex !== zIndex) p.btn.style.zIndex = zIndex;
+        bubbleStyleCache.set(p.id, { x: rx, y: ry, opacity, pointerEvents, zIndex });
       }
       raf = requestAnimationFrame(tick);
     };
@@ -2041,6 +2127,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     start();
 
     return () => {
+      applyThemeRef.current = null;
       stateRef.current.onPatrolStatus?.(null);
       window.clearInterval(signTimer);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -2059,15 +2146,29 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
         const mat = (mesh as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
         const mats = Array.isArray(mat) ? mat : mat ? [mat] : [];
         mats.forEach((m) => {
-          const withMap = m as THREE.MeshBasicMaterial;
-          if (withMap.map) withMap.map.dispose();
+          // Release every texture slot, not just map, so future materials
+          // with emissive/normal/etc. maps don't leak GPU textures.
+          const slots = m as unknown as Record<string, unknown>;
+          for (const key of [
+            "map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap",
+            "aoMap", "bumpMap", "displacementMap", "alphaMap", "envMap", "lightMap",
+          ]) {
+            const tex = slots[key];
+            if (tex instanceof THREE.Texture) tex.dispose();
+          }
           m.dispose();
         });
       });
       renderer.dispose();
       mount.removeChild(renderer.domElement);
     };
+    // Built once; day/night and data updates apply in place below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Day/night switch: update lights/fog/themed materials in place.
+  useEffect(() => {
+    applyThemeRef.current?.(day);
   }, [day]);
 
   // Repaint data screens in place when the snapshot changes.

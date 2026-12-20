@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bar, BarChart, Cell, LabelList, Line, LineChart, ReferenceLine,
@@ -925,6 +925,10 @@ export function App() {
   const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api.getDashboard({}) });
   const [throttleNotice, setThrottleNotice] = useState<string | null>(null);
   const autoRetryRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (retryTimerRef.current != null) window.clearTimeout(retryTimerRef.current);
+  }, []);
   const refresh = useMutation({
     mutationFn: (args: { scope: "all" | "quotes" | "intel"; manual?: boolean }) =>
       api.refreshDashboard({ scope: args.scope }),
@@ -933,17 +937,24 @@ export function App() {
       // stays visible meanwhile.
       if (!args.manual && autoRetryRef.current < 2) {
         autoRetryRef.current += 1;
-        window.setTimeout(() => refresh.mutate(args), 15_000);
+        if (retryTimerRef.current != null) window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null;
+          refresh.mutate(args);
+        }, 15_000);
       }
     },
     onSuccess: (result, args) => {
       autoRetryRef.current = 0;
       queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       if (args.manual && (result.throttled.quotes || result.throttled.intel)) {
+        const { quotes: qT, intel: iT } = result.throttled;
         setThrottleNotice(
-          result.throttled.intel
-            ? "刚刷新过：日历与资金数据 30 分钟内不重复刷新，行情已是最新。"
-            : "刚刷新过：行情 60 秒内不重复刷新，已是最新。",
+          qT && iT
+            ? "刚刷新过：行情（60 秒内）和日历与资金数据（30 分钟内）都不重复刷新，已是最新。"
+            : iT
+              ? "行情已刷新；日历与资金数据刚刷新过，30 分钟内不重复刷新。"
+              : "日历与资金数据已刷新；行情刚刷新过，60 秒内不重复刷新。",
         );
       } else if (args.manual) {
         setThrottleNotice(null);
@@ -984,16 +995,21 @@ export function App() {
       return saved === "day" || saved === "night" ? saved : "auto";
     } catch { return "auto"; }
   });
-  const [clockTick, setClockTick] = useState(0);
+  // Minute bucket: time-derived labels (next run, remaining tasks, auto
+  // day/night) only change per minute, so re-render at most once a minute.
+  const [minuteTick, setMinuteTick] = useState(() => Math.floor(Date.now() / 60_000));
   useEffect(() => {
-    const t = window.setInterval(() => setClockTick((n) => n + 1), 30_000);
+    const t = window.setInterval(() => {
+      const bucket = Math.floor(Date.now() / 60_000);
+      setMinuteTick((prev) => (prev === bucket ? prev : bucket));
+    }, 10_000);
     return () => window.clearInterval(t);
   }, []);
   const isDay = themeMode === "day" || (themeMode === "auto" && (() => {
     const h = new Date().getHours();
     return h >= 6 && h < 18;
   })());
-  void clockTick;
+  void minuteTick; // isDay (auto) re-evaluates each minute
   useEffect(() => {
     document.documentElement.dataset.theme = isDay ? "light" : "dark";
     try { window.localStorage.setItem("jin-rong-theme", themeMode); } catch { /* private mode */ }
@@ -1007,12 +1023,21 @@ export function App() {
     ? fmtBj(new Date(Math.max(...quotes.map((q) => Date.parse(q.updatedAt) || 0))).toISOString())
     : null;
 
-  const focusFloor = (f: FloorId) => {
+  const focusFloor = useCallback((f: FloorId) => {
     setFloor(f);
     setZoom(1);
-  };
-  const scrollTo = (id: string) =>
-    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+  const scrollTo = useCallback((id: string) =>
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }), []);
+  const handleSelect = useCallback((id: string, mode?: "follow" | "desk") => {
+    if (id === "__elevator" || id === "__none") { setSelected(null); setFollowName(null); setDeskName(null); focusFloor("all"); return; }
+    const c = CREW.find((m) => m.shortName === id);
+    if (!c) return;
+    setSelected(c);
+    focusFloor(c.floor);
+    if (mode === "follow") { setFollowName(c.shortName); setDeskName(null); }
+    else { setDeskName(c.shortName); setFollowName(null); } // smooth focus on workstation
+  }, [focusFloor]);
 
   const toolBtn = (active: boolean) =>
     `shrink-0 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[13px] font-medium border ${
@@ -1021,7 +1046,7 @@ export function App() {
         : "bg-[var(--surface)] text-[var(--soft-text)] border-[var(--panel-border)]"
     }`;
 
-  const crew3d: Crew3DInput[] = CREW.map((c) => {
+  const crew3d: Crew3DInput[] = useMemo(() => CREW.map((c) => {
     const task = TASKS[c.taskIndex];
     return {
       id: c.shortName,
@@ -1036,59 +1061,66 @@ export function App() {
       follow: followName === c.shortName,
       focusDesk: deskName === c.shortName,
     };
-  });
-  const btcQ = bySymbol.get("BTC");
-  const ethQ = bySymbol.get("ETH");
+    // minuteTick: next-run labels roll over each minute.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [patrolStatus, selected, floor, followName, deskName, minuteTick]);
   const fg = intel?.fear_greed;
   const fgLabelCn = fg?.label
     ? ({ "Extreme Fear": "极度恐惧", Fear: "恐惧", Neutral: "中性", Greed: "贪婪", "Extreme Greed": "极度贪婪" } as Record<string, string>)[fg.label] ?? fg.label
     : "";
-  const qqqQ = bySymbol.get("QQQ");
-  const todayBj = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
-  const nextEvent = CURATED_CAL.find((c) => c.date >= todayBj);
-  const nextEventDays = nextEvent
-    ? Math.round((Date.parse(`${nextEvent.date}T00:00:00Z`) - Date.parse(`${todayBj}T00:00:00Z`)) / 86400_000)
-    : null;
-  const nextEventLine = nextEvent
-    ? `下一件大事：${nextEvent.date.slice(5).replace("-", "月")}日 ${nextEvent.title.slice(0, 16)}${nextEventDays != null ? `（${nextEventDays === 0 ? "今天" : nextEventDays === 1 ? "明天" : `${nextEventDays}天后`}）` : ""}`
-    : "下一件大事：见数据日历";
-  const nowBjMin = (() => {
-    const t = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date());
-    const [h = 0, m = 0] = t.split(":").map(Number);
-    return h * 60 + m;
-  })();
-  const remainingToday = TASKS.flatMap((t) => t.times.split("·").map((x) => x.trim()))
-    .filter((t) => { const [h = 0, m = 0] = t.split(":").map(Number); return h * 60 + m > nowBjMin; })
-    .sort();
-  const tasksLine = remainingToday.length
-    ? `今日任务：还剩 ${remainingToday.length} 个时间点 · 下一班 ${remainingToday[0]}`
-    : "今日任务：已全部跑完";
-  const screenData: ScreenData = {
-    btcPrice: btcQ?.price != null ? `$${fmtPrice(btcQ.price, "BTC")}` : "—",
-    btcPct: fmtPct(btcQ?.changePercent),
-    btcUp: (btcQ?.changePercent ?? 0) >= 0,
-    spark: (btcQ?.history ?? []).map((p) => p.close),
-    ethLine: `ETH ${ethQ?.price != null ? `$${fmtPrice(ethQ.price)}` : "—"} ${fmtPct(ethQ?.changePercent)}`,
-    fgLine: `恐惧贪婪 ${fg?.value != null ? Math.round(fg.value) : "—"}${fgLabelCn ? ` · ${fgLabelCn}` : ""}`,
-    tiles: [...MAG7, ...PICKS].map((sym) => ({
-      symbol: sym,
-      pct: bySymbol.get(sym)?.changePercent ?? null,
-      pctText: fmtPct(bySymbol.get(sym)?.changePercent),
-    })),
-    vaultLine: (() => {
-      const hold = intel?.treasury.find((t) => t.symbol === "MSTR")?.btc_holdings;
-      return hold != null ? `MSTR ${(hold / 10000).toFixed(2)}万 BTC` : "持仓见下方";
-    })(),
-    fedRate: intel?.fed?.target_range ?? "—",
-    fedLine: intel?.fed?.next_fomc_cn
-      ? `下次 FOMC：${intel.fed.next_fomc_cn.replace(/（[^）]*）/g, "")}`
-      : "",
-    calendarLine: intel?.econ[0] ? `下一个：${intel.econ[0].name_cn.slice(0, 10)}` : "",
-    qqqLine: `QQQ ${qqqQ?.price != null ? `$${fmtPrice(qqqQ.price)}` : "—"} ${fmtPct(qqqQ?.changePercent)}`,
-    nextEventLine,
-    sourceLine: btcQ?.sourceLabel ? `来源 ${btcQ.sourceLabel}` : "",
-    tasksLine,
-  };
+  const { screenData, nextEventLine, tasksLine } = useMemo(() => {
+    const btcQ = bySymbol.get("BTC");
+    const ethQ = bySymbol.get("ETH");
+    const qqqQ = bySymbol.get("QQQ");
+    const todayBj = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date());
+    const nextEvent = CURATED_CAL.find((c) => c.date >= todayBj);
+    const nextEventDays = nextEvent
+      ? Math.round((Date.parse(`${nextEvent.date}T00:00:00Z`) - Date.parse(`${todayBj}T00:00:00Z`)) / 86400_000)
+      : null;
+    const nextEventLine = nextEvent
+      ? `下一件大事：${nextEvent.date.slice(5).replace("-", "月")}日 ${nextEvent.title.slice(0, 16)}${nextEventDays != null ? `（${nextEventDays === 0 ? "今天" : nextEventDays === 1 ? "明天" : `${nextEventDays}天后`}）` : ""}`
+      : "下一件大事：见数据日历";
+    const nowBjMin = (() => {
+      const t = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date());
+      const [h = 0, m = 0] = t.split(":").map(Number);
+      return h * 60 + m;
+    })();
+    const remainingToday = TASKS.flatMap((t) => t.times.split("·").map((x) => x.trim()))
+      .filter((t) => { const [h = 0, m = 0] = t.split(":").map(Number); return h * 60 + m > nowBjMin; })
+      .sort();
+    const tasksLine = remainingToday.length
+      ? `今日任务：还剩 ${remainingToday.length} 个时间点 · 下一班 ${remainingToday[0]}`
+      : "今日任务：已全部跑完";
+    const screenData: ScreenData = {
+      btcPrice: btcQ?.price != null ? `$${fmtPrice(btcQ.price, "BTC")}` : "—",
+      btcPct: fmtPct(btcQ?.changePercent),
+      btcUp: (btcQ?.changePercent ?? 0) >= 0,
+      spark: (btcQ?.history ?? []).map((p) => p.close),
+      ethLine: `ETH ${ethQ?.price != null ? `$${fmtPrice(ethQ.price)}` : "—"} ${fmtPct(ethQ?.changePercent)}`,
+      fgLine: `恐惧贪婪 ${fg?.value != null ? Math.round(fg.value) : "—"}${fgLabelCn ? ` · ${fgLabelCn}` : ""}`,
+      tiles: [...MAG7, ...PICKS].map((sym) => ({
+        symbol: sym,
+        pct: bySymbol.get(sym)?.changePercent ?? null,
+        pctText: fmtPct(bySymbol.get(sym)?.changePercent),
+      })),
+      vaultLine: (() => {
+        const hold = intel?.treasury.find((t) => t.symbol === "MSTR")?.btc_holdings;
+        return hold != null ? `MSTR ${(hold / 10000).toFixed(2)}万 BTC` : "持仓见下方";
+      })(),
+      fedRate: intel?.fed?.target_range ?? "—",
+      fedLine: intel?.fed?.next_fomc_cn
+        ? `下次 FOMC：${intel.fed.next_fomc_cn.replace(/（[^）]*）/g, "")}`
+        : "",
+      calendarLine: intel?.econ[0] ? `下一个：${intel.econ[0].name_cn.slice(0, 10)}` : "",
+      qqqLine: `QQQ ${qqqQ?.price != null ? `$${fmtPrice(qqqQ.price)}` : "—"} ${fmtPct(qqqQ?.changePercent)}`,
+      nextEventLine,
+      sourceLine: btcQ?.sourceLabel ? `来源 ${btcQ.sourceLabel}` : "",
+      tasksLine,
+    };
+    return { screenData, nextEventLine, tasksLine };
+    // minuteTick: next-event countdown / remaining-tasks lines roll per minute.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bySymbol, intel, minuteTick]);
 
   // Per-character latest-data lines for the detail panel (facts only).
   const detailFor = (c: CrewMember): { lines: string[]; target: string; targetLabel: string } => {
@@ -1240,15 +1272,7 @@ export function App() {
               floor={floor}
               zoom={zoom}
               onPatrolStatus={setPatrolStatus}
-              onSelect={(id, mode) => {
-                if (id === "__elevator" || id === "__none") { setSelected(null); setFollowName(null); setDeskName(null); focusFloor("all"); return; }
-                const c = CREW.find((m) => m.shortName === id);
-                if (!c) return;
-                setSelected(c);
-                focusFloor(c.floor);
-                if (mode === "follow") { setFollowName(c.shortName); setDeskName(null); }
-                else { setDeskName(c.shortName); setFollowName(null); } // smooth focus on workstation
-              }}
+              onSelect={handleSelect}
             />
           </div>
           </div>

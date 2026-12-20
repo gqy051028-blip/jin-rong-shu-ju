@@ -32,6 +32,11 @@ const INTEL_KEY = "intel";
 // Refresh throttling: minimum interval between real fetches per half, so
 // repeated manual clicks don't burn search/inference quota. Concurrent
 // calls for the same half merge onto one in-flight run.
+// NOTE: inFlight is per-process memory only. This artifact runs as a single
+// instance, so that is sufficient; if it ever scales horizontally, the
+// merge lock would need to move to the DB (TTL lease) or shared KV —
+// until then, worst case across processes is a duplicate refresh, which
+// the per-section merge below makes harmless to stored data.
 const QUOTES_MIN_INTERVAL_MS = 60_000;
 const INTEL_MIN_INTERVAL_MS = 30 * 60_000;
 const inFlight: { quotes: Promise<unknown> | null; intel: Promise<unknown> | null } = {
@@ -310,7 +315,11 @@ export const Actions = {
             .catch(() => refreshStatus(ctx, INTEL_KEY));
         }
       }
-      ctx.invalidateQueries();
+      // Only invalidate when at least one half actually refreshed; a fully
+      // throttled call changed nothing, so don't make clients refetch.
+      const ranQuotes = (args.scope === "all" || args.scope === "quotes") && !throttled.quotes;
+      const ranIntel = (args.scope === "all" || args.scope === "intel") && !throttled.intel;
+      if (ranQuotes || ranIntel) ctx.invalidateQueries();
       return { quotesStatus, intelStatus, throttled };
     },
   }),
@@ -440,24 +449,63 @@ function beijingToday(): string {
   }).format(new Date());
 }
 
-async function searchBlock(ctx: Ctx, label: string, query: string): Promise<string> {
-  const result = await ctx.tool.web_search(query);
-  const lines = result.content.results.slice(0, 6).map((r, i) =>
-    `[${label}${i + 1}] title: ${r.title}\nurl: ${r.url ?? ""}\nsource: ${r.source ?? ""}\nsnippet: ${(r.snippet ?? "").slice(0, 900)}`,
-  );
-  return `## ${label}\n${lines.join("\n\n")}`;
+const SEARCH_TIMEOUT_MS = 40_000;
+const INTEL_BUDGET_MS = 300_000;
+const INTEL_RESERVE_MS = 20_000; // parsing + save headroom inside the budget
+
+interface SearchHit { title: string; url: string; source: string; snippet: string }
+
+// One search group with its own timeout, so a slow group degrades to
+// partial_failed instead of eating the inference budget. Top 4 hits,
+// 400-char snippets: keeps the extraction prompt lean (~35KB, not ~70KB).
+async function searchGroup(
+  ctx: Ctx, label: string, query: string,
+): Promise<{ label: string; hits: SearchHit[] }> {
+  const result = await Promise.race([
+    ctx.tool.web_search(query),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`${label} 搜索超时`)), SEARCH_TIMEOUT_MS),
+    ),
+  ]);
+  const hits = result.content.results.slice(0, 4).map((r) => ({
+    title: r.title,
+    url: r.url ?? "",
+    source: r.source ?? "",
+    snippet: (r.snippet ?? "").slice(0, 400),
+  }));
+  return { label, hits };
+}
+
+// Format groups for the prompt, dropping hits already seen in an earlier
+// group (same URL, or same title when no URL) so duplicates don't burn tokens.
+function formatSearchBlocks(groups: { label: string; hits: SearchHit[] }[]): string {
+  const seen = new Set<string>();
+  return groups.map(({ label, hits }) => {
+    const fresh = hits.filter((h) => {
+      const key = h.url || h.title;
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (!fresh.length) return `## ${label}\n（无新结果）`;
+    const lines = fresh.map((h, i) =>
+      `[${label}${i + 1}] title: ${h.title}\nurl: ${h.url}\nsource: ${h.source}\nsnippet: ${h.snippet}`,
+    );
+    return `## ${label}\n${lines.join("\n\n")}`;
+  }).join("\n\n");
 }
 
 function refreshIntel(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
   return refreshData<Intel>(ctx, INTEL_KEY, {
     label: "日历与资金数据",
-    timeoutMs: 300_000,
+    timeoutMs: INTEL_BUDGET_MS,
     isEmpty: (d) =>
       d.etf == null && d.fear_greed == null && d.treasury.length === 0 &&
       d.earnings.length === 0 && d.econ.length === 0 && d.holidays.length === 0 &&
       d.fed == null && d.risks.length === 0,
     fetch: async () => {
+      const startedAt = Date.now();
       const today = beijingToday();
       const monthYear = new Intl.DateTimeFormat("en-US", {
         timeZone: "Asia/Shanghai", month: "long", year: "numeric",
@@ -480,15 +528,16 @@ function refreshIntel(ctx: Ctx) {
       // One failed search group degrades only its own section (kept from the
       // previous snapshot by the per-section merge); the rest still extract.
       const settled = await Promise.allSettled(
-        searches.map((x) => searchBlock(ctx, x.label, x.query)),
+        searches.map((x) => searchGroup(ctx, x.label, x.query)),
       );
       const failedLabels: string[] = [];
-      const blocks = settled.map((r, idx) => {
+      const groups = settled.map((r, idx) => {
         if (r.status === "fulfilled") return r.value;
         const label = searches[idx]?.label ?? "未知栏目";
         failedLabels.push(label);
-        return `## ${label}\n（本组搜索失败，无数据，该栏目留空）`;
+        return { label, hits: [] as SearchHit[] };
       });
+      const blocks = formatSearchBlocks(groups);
       const prompt = [
         `Today is ${today} (Asia/Shanghai). Extract structured financial-calendar facts from the search results below.`,
         `Rules: only include facts explicitly stated in the snippets; use null / empty arrays when not stated; never guess a date, number, or holding.`,
@@ -507,14 +556,22 @@ function refreshIntel(ctx: Ctx) {
           : ``,
         `Write Chinese text fields in Simplified Chinese. Do not include any investment advice, price predictions, or buy/sell recommendations anywhere.`,
         ``,
-        blocks.join("\n\n"),
+        blocks,
       ].join("\n");
-      const extracted = await ctx.inference.complete(prompt, { schema: intelSchema, timeout_secs: 240 });
+      // Inference gets whatever budget remains after search, minus reserve
+      // for parsing/saving, so the outer timeout never fires first.
+      const elapsedMs = Date.now() - startedAt;
+      const inferenceSecs = Math.min(
+        240,
+        Math.max(30, Math.floor((INTEL_BUDGET_MS - elapsedMs - INTEL_RESERVE_MS) / 1000)),
+      );
+      const extracted = await ctx.inference.complete(prompt, { schema: intelSchema, timeout_secs: inferenceSecs });
       return { ...extracted, partial_failed: failedLabels };
     },
     save: async (data) => {
-      // Merge per section: a section the extraction came back empty on keeps
-      // the previously stored value instead of wiping good data.
+      // Merge per section (and per item/field where a section is a set):
+      // anything the extraction came back empty or shell-only on keeps the
+      // previously stored value instead of wiping good data.
       const prevRows = await db.select().from(schema.intel).where(eq(schema.intel.id, 1));
       let prev: Intel | null = null;
       if (prevRows[0]) {
@@ -530,31 +587,102 @@ function refreshIntel(ctx: Ctx) {
         (f.target_range == null && f.last_change_cn == null && f.next_fomc_cn == null &&
           f.expectations.length === 0 && f.expectations_cn == null &&
           f.balance_sheet_cn == null && f.officials.length === 0);
-      const merged: Intel = prev
-        ? {
-            partial_failed: data.partial_failed,
-            etf: data.etf ?? prev.etf,
-            fear_greed:
-              data.fear_greed?.value != null ? data.fear_greed : prev.fear_greed,
-            // Treasury merges per company: a company missing from this
-            // extraction keeps its last disclosed holdings.
-            treasury: [
-              ...data.treasury,
-              ...prev.treasury.filter(
-                (p) => !data.treasury.some((t) => t.symbol === p.symbol),
-              ),
-            ],
-            earnings: data.earnings.length ? data.earnings : prev.earnings,
-            econ: data.econ.length ? data.econ : prev.econ,
-            fed: fedEmpty(data.fed) ? prev.fed : data.fed,
-            risks: data.risks.length ? data.risks : prev.risks,
-            holidays: data.holidays.length ? data.holidays : prev.holidays,
-          }
-        : data;
+      // A section only counts as refreshed when it carries real new content;
+      // shell objects (non-null, core fields all null) never overwrite.
+      const etfHasData = (e: Intel["etf"]) =>
+        e != null &&
+        (e.net_flow_usd_m != null || e.ibit_usd_m != null ||
+          e.fbtc_usd_m != null || e.history.length > 0);
+      const treasuryHasData = (t: Intel["treasury"][number]) =>
+        t.btc_holdings != null || t.avg_cost_usd != null ||
+        (t.latest_action_cn != null && t.latest_action_cn.trim() !== "") ||
+        t.action_date != null;
+      const riskHasData = (r: Intel["risks"][number]) =>
+        r.title_cn.trim() !== "" && r.fact_cn.trim() !== "" &&
+        r.impact_cn.trim() !== "" && r.next_cn.trim() !== "";
+      const freshTreasury = data.treasury.filter(treasuryHasData);
+      const freshRisks = data.risks.filter(riskHasData);
+      const anyFresh =
+        etfHasData(data.etf) ||
+        data.fear_greed?.value != null ||
+        freshTreasury.length > 0 ||
+        data.earnings.length > 0 ||
+        data.econ.length > 0 ||
+        !fedEmpty(data.fed) ||
+        freshRisks.length > 0 ||
+        data.holidays.length > 0;
+
+      let merged: Intel;
+      if (!prev) {
+        merged = {
+          ...data,
+          etf: etfHasData(data.etf) ? data.etf : null,
+          treasury: freshTreasury,
+          risks: freshRisks,
+        };
+      } else {
+        // ETF: field-level merge so a partial extraction (e.g. only IBIT)
+        // doesn't null out the rest of the previous snapshot.
+        const etf = etfHasData(data.etf) && data.etf
+          ? {
+              date: data.etf.date ?? prev.etf?.date ?? null,
+              net_flow_usd_m: data.etf.net_flow_usd_m ?? prev.etf?.net_flow_usd_m ?? null,
+              ibit_usd_m: data.etf.ibit_usd_m ?? prev.etf?.ibit_usd_m ?? null,
+              fbtc_usd_m: data.etf.fbtc_usd_m ?? prev.etf?.fbtc_usd_m ?? null,
+              note_cn: data.etf.note_cn ?? prev.etf?.note_cn ?? null,
+              history: data.etf.history.length ? data.etf.history : prev.etf?.history ?? [],
+              source_title: data.etf.source_title ?? prev.etf?.source_title ?? null,
+              source_url: data.etf.source_url ?? prev.etf?.source_url ?? null,
+            }
+          : prev.etf;
+        // Treasury: merge per company, field by field; shell entries and
+        // missing companies keep their last disclosed values.
+        const treasuryBySymbol = new Map(prev.treasury.map((t) => [t.symbol, t]));
+        for (const t of freshTreasury) {
+          const old = treasuryBySymbol.get(t.symbol);
+          treasuryBySymbol.set(t.symbol, old
+            ? {
+                symbol: t.symbol,
+                btc_holdings: t.btc_holdings ?? old.btc_holdings,
+                avg_cost_usd: t.avg_cost_usd ?? old.avg_cost_usd,
+                latest_action_cn: t.latest_action_cn ?? old.latest_action_cn,
+                action_date: t.action_date ?? old.action_date,
+                source_title: t.source_title ?? old.source_title,
+                source_url: t.source_url ?? old.source_url,
+              }
+            : t);
+        }
+        // Risks: merge per id; returning 1 of 4 risks must not drop the
+        // other 3. Canonical order keeps the radar layout stable.
+        const RISK_ORDER = ["tightening", "dollar_yen", "oil", "ai_debt"] as const;
+        const riskById = new Map(prev.risks.map((r) => [r.id, r]));
+        for (const r of freshRisks) riskById.set(r.id, r);
+        const risks = RISK_ORDER.flatMap((id) => {
+          const r = riskById.get(id);
+          return r ? [r] : [];
+        });
+        merged = {
+          partial_failed: data.partial_failed,
+          etf,
+          fear_greed:
+            data.fear_greed?.value != null ? data.fear_greed : prev.fear_greed,
+          treasury: [...treasuryBySymbol.values()],
+          earnings: data.earnings.length ? data.earnings : prev.earnings,
+          econ: data.econ.length ? data.econ : prev.econ,
+          fed: fedEmpty(data.fed) ? prev.fed : data.fed,
+          risks,
+          holidays: data.holidays.length ? data.holidays : prev.holidays,
+        };
+      }
       const row = {
         id: 1,
         payloadJson: JSON.stringify(sanitizeIntelUrls(merged)),
-        updatedAt: new Date(),
+        // Only claim freshness when at least one section actually brought
+        // new data; an all-shell/empty extraction keeps the old timestamp
+        // so "更新于" and the stale check stay honest.
+        updatedAt: prev && !anyFresh && prevRows[0]
+          ? prevRows[0].updatedAt
+          : new Date(),
       };
       await db
         .insert(schema.intel)
