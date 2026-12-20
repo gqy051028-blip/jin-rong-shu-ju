@@ -60,8 +60,14 @@ const sourceFields = {
   source_url: z.string().nullable(),
 };
 
+const INTEL_SECTIONS = [
+  "etf", "fear_greed", "treasury", "earnings", "econ", "fed", "risks", "holidays",
+] as const;
+
 export const intelSchema = z.object({
   partial_failed: z.array(z.string()).default([]).describe("Search groups that failed in the last refresh; set by the server, extraction leaves empty"),
+  section_updated_at: z.record(z.string(), z.string()).default({}).describe("Per-section last-fresh-data ISO timestamps; set by the server on save, extraction leaves empty"),
+  cleared: z.array(z.enum(INTEL_SECTIONS)).default([]).describe("Sections the snippets EXPLICITLY state are withdrawn/no longer applicable (e.g. a fund discontinued); empty in almost all cases — missing data is NOT cleared"),
   etf: z
     .object({
       date: z.string().nullable().describe("Trading date the flow figure is for, YYYY-MM-DD"),
@@ -455,18 +461,40 @@ const INTEL_RESERVE_MS = 20_000; // parsing + save headroom inside the budget
 
 interface SearchHit { title: string; url: string; source: string; snippet: string }
 
+// ctx.tool.web_search takes no AbortSignal (ToolSearchOptions is only
+// since/until/language/location), so a timeout cannot cancel the underlying
+// request — it only stops us waiting. Mitigations: per-group timeout,
+// bounded concurrency (below), the 30-min intel throttle preventing rapid
+// re-fires, and tracking abandoned searches here until they settle so the
+// load is at least visible in logs instead of silent.
+const abandonedSearches = new Map<string, number>();
+
 // One search group with its own timeout, so a slow group degrades to
 // partial_failed instead of eating the inference budget. Top 4 hits,
 // 400-char snippets: keeps the extraction prompt lean (~35KB, not ~70KB).
 async function searchGroup(
   ctx: Ctx, label: string, query: string,
 ): Promise<{ label: string; hits: SearchHit[] }> {
+  const search = ctx.tool.web_search(query);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const result = await Promise.race([
-    ctx.tool.web_search(query),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} 搜索超时`)), SEARCH_TIMEOUT_MS),
-    ),
-  ]);
+    search,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        abandonedSearches.set(label, Date.now());
+        console.warn(
+          `[intel] search "${label}" timed out after ${SEARCH_TIMEOUT_MS}ms; ` +
+          `underlying request not cancellable, ${abandonedSearches.size} abandoned in flight`,
+        );
+        // Drop the tracking entry (and swallow late errors) once it settles.
+        search.then(
+          () => abandonedSearches.delete(label),
+          () => abandonedSearches.delete(label),
+        );
+        reject(new Error(`${label} 搜索超时`));
+      }, SEARCH_TIMEOUT_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
   const hits = result.content.results.slice(0, 4).map((r) => ({
     title: r.title,
     url: r.url ?? "",
@@ -527,8 +555,24 @@ function refreshIntel(ctx: Ctx) {
       ];
       // One failed search group degrades only its own section (kept from the
       // previous snapshot by the per-section merge); the rest still extract.
-      const settled = await Promise.allSettled(
-        searches.map((x) => searchGroup(ctx, x.label, x.query)),
+      // Bounded concurrency: at most 6 searches in flight, so a refresh
+      // (plus any abandoned timed-out searches) can't burst the provider.
+      const settled: PromiseSettledResult<{ label: string; hits: SearchHit[] }>[] =
+        new Array(searches.length);
+      let nextSearch = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(6, searches.length) }, async () => {
+          while (nextSearch < searches.length) {
+            const idx = nextSearch++;
+            const item = searches[idx];
+            if (!item) break;
+            try {
+              settled[idx] = { status: "fulfilled", value: await searchGroup(ctx, item.label, item.query) };
+            } catch (reason) {
+              settled[idx] = { status: "rejected", reason };
+            }
+          }
+        }),
       );
       const failedLabels: string[] = [];
       const groups = settled.map((r, idx) => {
@@ -554,6 +598,7 @@ function refreshIntel(ctx: Ctx) {
         failedLabels.length
           ? `These search groups failed and have no data: ${failedLabels.join(", ")}. Leave the corresponding sections null/empty; do not fill them from other groups.`
           : ``,
+        `cleared: list a section ONLY if snippets explicitly state its data is withdrawn or no longer applicable (e.g. an ETF discontinued, a company announcing it sold all BTC is treasury data with btc_holdings 0, not cleared). Absent or stale data is never cleared; when in doubt leave cleared empty.`,
         `Write Chinese text fields in Simplified Chinese. Do not include any investment advice, price predictions, or buy/sell recommendations anywhere.`,
         ``,
         blocks,
@@ -566,7 +611,7 @@ function refreshIntel(ctx: Ctx) {
         Math.max(30, Math.floor((INTEL_BUDGET_MS - elapsedMs - INTEL_RESERVE_MS) / 1000)),
       );
       const extracted = await ctx.inference.complete(prompt, { schema: intelSchema, timeout_secs: inferenceSecs });
-      return { ...extracted, partial_failed: failedLabels };
+      return { ...extracted, partial_failed: failedLabels, section_updated_at: {} };
     },
     save: async (data) => {
       // Merge per section (and per item/field where a section is a set):
@@ -602,15 +647,21 @@ function refreshIntel(ctx: Ctx) {
         r.impact_cn.trim() !== "" && r.next_cn.trim() !== "";
       const freshTreasury = data.treasury.filter(treasuryHasData);
       const freshRisks = data.risks.filter(riskHasData);
+      const freshSections: Record<(typeof INTEL_SECTIONS)[number], boolean> = {
+        etf: etfHasData(data.etf),
+        fear_greed: data.fear_greed?.value != null,
+        treasury: freshTreasury.length > 0,
+        earnings: data.earnings.length > 0,
+        econ: data.econ.length > 0,
+        fed: !fedEmpty(data.fed),
+        risks: freshRisks.length > 0,
+        holidays: data.holidays.length > 0,
+      };
+      // Explicitly-cleared sections count as fresh information too, but a
+      // section that also brought new data is never cleared by the same run.
+      const clearedSections = data.cleared.filter((k) => !freshSections[k]);
       const anyFresh =
-        etfHasData(data.etf) ||
-        data.fear_greed?.value != null ||
-        freshTreasury.length > 0 ||
-        data.earnings.length > 0 ||
-        data.econ.length > 0 ||
-        !fedEmpty(data.fed) ||
-        freshRisks.length > 0 ||
-        data.holidays.length > 0;
+        Object.values(freshSections).some(Boolean) || clearedSections.length > 0;
 
       let merged: Intel;
       if (!prev) {
@@ -663,6 +714,8 @@ function refreshIntel(ctx: Ctx) {
         });
         merged = {
           partial_failed: data.partial_failed,
+          section_updated_at: {},
+          cleared: [],
           etf,
           fear_greed:
             data.fear_greed?.value != null ? data.fear_greed : prev.fear_greed,
@@ -674,6 +727,40 @@ function refreshIntel(ctx: Ctx) {
           holidays: data.holidays.length ? data.holidays : prev.holidays,
         };
       }
+      // Apply explicit clears: drop the retained old value for sections
+      // the source said are withdrawn (missing data alone never clears).
+      for (const key of clearedSections) {
+        if (key === "etf") merged.etf = null;
+        else if (key === "fear_greed") merged.fear_greed = null;
+        else if (key === "fed") merged.fed = null;
+        else merged[key] = [];
+      }
+      // Per-section data age: fresh or cleared sections stamp now; retained
+      // sections keep their previous stamp so the UI can flag stale data
+      // instead of old values silently living forever.
+      const nowIso = new Date().toISOString();
+      const prevSectionAt = prev?.section_updated_at ?? {};
+      const prevStamp = prevRows[0]?.updatedAt.toISOString() ?? nowIso;
+      const sectionHasData: Record<(typeof INTEL_SECTIONS)[number], boolean> = {
+        etf: merged.etf != null,
+        fear_greed: merged.fear_greed != null,
+        treasury: merged.treasury.length > 0,
+        earnings: merged.earnings.length > 0,
+        econ: merged.econ.length > 0,
+        fed: merged.fed != null,
+        risks: merged.risks.length > 0,
+        holidays: merged.holidays.length > 0,
+      };
+      merged.section_updated_at = Object.fromEntries(
+        INTEL_SECTIONS.flatMap((key) =>
+          sectionHasData[key]
+            ? [[key, freshSections[key] || clearedSections.includes(key)
+                ? nowIso
+                : prevSectionAt[key] ?? prevStamp]]
+            : [],
+        ),
+      );
+      merged.cleared = [];
       const row = {
         id: 1,
         payloadJson: JSON.stringify(sanitizeIntelUrls(merged)),

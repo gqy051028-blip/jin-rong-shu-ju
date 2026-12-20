@@ -771,13 +771,16 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
   const applyThemeRef = useRef<((d: boolean) => void) | null>(null);
   // Lightweight change key from the fields the screens actually draw,
   // instead of serializing the whole ScreenData object every render.
+  // Length-prefixed fields make the encoding injective: field text that
+  // contains separators can never collide with a different field split.
+  const enc = (v: string) => `${v.length}:${v}`;
   const screenKey = [
-    screen.btcPrice, screen.btcPct, screen.btcUp, screen.ethLine, screen.fgLine,
+    screen.btcPrice, screen.btcPct, String(screen.btcUp), screen.ethLine, screen.fgLine,
     screen.vaultLine, screen.fedRate, screen.fedLine, screen.calendarLine,
     screen.qqqLine, screen.nextEventLine, screen.tasksLine, screen.sourceLine,
-    screen.spark.join(","),
-    screen.tiles.map((t) => `${t.symbol}:${t.pctText}`).join(","),
-  ].join("|");
+    `${screen.spark.length}#${screen.spark.join(",")}`,
+    `${screen.tiles.length}#${screen.tiles.map((t) => `${enc(t.symbol)}${enc(t.pctText)}`).join("")}`,
+  ].map(enc).join("");
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -1871,6 +1874,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     // ---------- animation ----------
     const clock = new THREE.Clock();
     const bubbleStyleCache = new Map<string, { x: number; y: number; opacity: string; pointerEvents: string; zIndex: string }>();
+    let disposed = false;
     let raf = 0;
     let elapsed = 0;
     const headWorld = new THREE.Vector3();
@@ -1878,6 +1882,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
 
     let running = false;
     const tick = () => {
+      if (disposed) return;
       if (document.hidden) { running = false; return; }
       const dt = Math.min(clock.getDelta(), 0.05);
       elapsed += dt;
@@ -2126,7 +2131,12 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     document.addEventListener("visibilitychange", onVisibility);
     start();
 
+    // Cleanup inventory: signTimer interval, visibilitychange listener,
+    // RAF loop, ResizeObserver, and all pointer/wheel listeners are
+    // released here; `disposed` also stops any already-queued tick.
     return () => {
+      disposed = true;
+      running = false;
       applyThemeRef.current = null;
       stateRef.current.onPatrolStatus?.(null);
       window.clearInterval(signTimer);
@@ -2140,25 +2150,33 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       elDom.removeEventListener("pointercancel", onPointerUp);
       elDom.removeEventListener("wheel", onWheel);
       elDom.removeEventListener("pointerleave", onPointerLeave);
+      // Geometries/materials/textures are shared across meshes (box caches,
+      // tower texture, …): collect first, dispose each exactly once.
+      const geometries = new Set<THREE.BufferGeometry>();
+      const materials = new Set<THREE.Material>();
+      const textures = new Set<THREE.Texture>();
       scene.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
-        if (mesh.geometry) mesh.geometry.dispose();
+        if (mesh.geometry) geometries.add(mesh.geometry);
         const mat = (mesh as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
         const mats = Array.isArray(mat) ? mat : mat ? [mat] : [];
         mats.forEach((m) => {
-          // Release every texture slot, not just map, so future materials
-          // with emissive/normal/etc. maps don't leak GPU textures.
+          materials.add(m);
+          // Every texture slot, not just map, so future materials with
+          // emissive/normal/etc. maps don't leak GPU textures.
           const slots = m as unknown as Record<string, unknown>;
           for (const key of [
             "map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap",
             "aoMap", "bumpMap", "displacementMap", "alphaMap", "envMap", "lightMap",
           ]) {
             const tex = slots[key];
-            if (tex instanceof THREE.Texture) tex.dispose();
+            if (tex instanceof THREE.Texture) textures.add(tex);
           }
-          m.dispose();
         });
       });
+      textures.forEach((t) => t.dispose());
+      materials.forEach((m) => m.dispose());
+      geometries.forEach((g) => g.dispose());
       renderer.dispose();
       mount.removeChild(renderer.domElement);
     };

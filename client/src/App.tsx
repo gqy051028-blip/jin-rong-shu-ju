@@ -53,6 +53,16 @@ function fmtBj(iso: string | null | undefined): string {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : bjFmt.format(d);
 }
+// A retained section whose last fresh extraction is over a week old is
+// flagged in place, so merged old values never silently pass as current.
+function staleSectionLabel(intel: Intel | null, key: string): string | null {
+  const iso = intel?.section_updated_at?.[key];
+  if (!iso) return null;
+  const at = Date.parse(iso);
+  if (!at || Date.now() - at <= 7 * 86400_000) return null;
+  return `数据较旧 · 截至 ${fmtBj(iso)} 更新`;
+}
+
 function etToDate(wall: string): Date | null {
   const m = wall.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
   if (!m) return null;
@@ -729,6 +739,9 @@ function EtfSection({ intel, refreshing }: { intel: Intel | null; refreshing: bo
         <h3 className="font-semibold">美国现货 BTC ETF 资金流</h3>
         {etf.date && <span className="num text-xs text-[var(--dim)]">{etf.date}</span>}
       </div>
+      {staleSectionLabel(intel, "etf") && (
+        <p className="mt-1 text-xs font-medium text-[var(--amber)]">{staleSectionLabel(intel, "etf")}</p>
+      )}
       <div className="num mt-2 text-3xl font-bold" style={{ color: pctColor(net) }}>
         {net == null ? "—" : `${net >= 0 ? "净流入" : "净流出"} $${Math.abs(net).toFixed(1)}M`}
       </div>
@@ -767,6 +780,9 @@ function TreasurySection({ intel, bySymbol, refreshing }: {
         <h3 className="font-semibold">BTC 财库公司</h3>
         <span className="text-xs text-[var(--dim)]">持仓为公司披露口径</span>
       </div>
+      {staleSectionLabel(intel, "treasury") && (
+        <p className="mt-1 text-xs font-medium text-[var(--amber)]">{staleSectionLabel(intel, "treasury")}</p>
+      )}
       {rows.length === 0 && <p className="mt-2 text-sm text-[var(--dim)]">{refreshing ? "刷新中…" : "暂无数据"}</p>}
       {rows.map((t) => {
         const q = bySymbol.get(t.symbol);
@@ -884,6 +900,9 @@ function RiskRadar({ intel, refreshing }: { intel: Intel | null; refreshing: boo
     <div>
       <p className="pb-2 text-xs text-[var(--dim)]">
         每张卡分开写：已确认事实 / 为什么重要（推测已标注）/ 下一验证点。只汇总信息，不构成投资建议。
+        {staleSectionLabel(intel, "risks") && (
+          <span className="font-medium text-[var(--amber)]"> {staleSectionLabel(intel, "risks")}</span>
+        )}
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
         {risks.map((r) => (
