@@ -1,0 +1,13 @@
+node_modules/
+app.db
+app.db-*
+blobs/
+.space-build/
+.space-build-cvm/
+.harness/
+audits/
+client/dist/
+client/dist-cvm/
+*.log
+.env
+.env.*

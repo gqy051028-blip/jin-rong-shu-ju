@@ -1,0 +1,23 @@
+{
+  "description": "A financial data dashboard combining a market watch board (BTC, US stock watchlist, Bitcoin treasury companies) with a data calendar (earnings, economic data releases, US market open/closed days).",
+  "entry": "client/dist/index.html",
+  "name": "金融数据",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "jin-rong-shu-ju",
+  "targets": [
+    "mobile",
+    "desktop",
+    "widget"
+  ],
+  "widgets": [
+    {
+      "id": "default",
+      "name": "BTC 行情",
+      "refreshMinutes": 30
+    }
+  ],
+  "declared_hosts": [
+    "data-api.binance.vision"
+  ]
+}

@@ -1,0 +1,447 @@
+// 金融数据: market watch board + data calendar.
+// Quotes come from ctx.tool.finance_ticker (structured fields only).
+// ETF flows / fear&greed / treasury holdings / earnings / econ releases /
+// NYSE holidays come from ctx.tool.web_search snippets distilled by
+// ctx.inference.complete into a strict schema, keeping source URLs verbatim.
+// Everything is cached in ctx.db; refresh helpers keep stored rows on failure.
+
+import {
+defineAction,
+refreshData,
+refreshEach,
+refreshStatus,
+refreshStatusSchema,
+z,
+type ActionsModule,
+type Ctx,
+} from "@hatch/space-sdk";
+import { eq } from "drizzle-orm";
+import * as schema from "./schema";
+
+export const CRYPTO = ["BTC", "ETH"] as const;
+export const WATCHLIST = [
+  "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA",
+  "ANT", "MU", "SNDK", "SPCX", "QQQ", "MSTR",
+] as const;
+export const TREASURY = ["MSTR", "ASST", "XXI", "3350.T", "MARA"] as const;
+const ALL_SYMBOLS: string[] = [...new Set<string>([...CRYPTO, ...WATCHLIST, ...TREASURY])];
+
+const QUOTES_KEY = "quotes";
+const INTEL_KEY = "intel";
+
+// ---- Intel schema (shared by inference extraction and the API response) ----
+
+const sourceFields = {
+  source_title: z.string().nullable(),
+  source_url: z.string().nullable(),
+};
+
+export const intelSchema = z.object({
+  etf: z
+    .object({
+      date: z.string().nullable().describe("Trading date the flow figure is for, YYYY-MM-DD"),
+      net_flow_usd_m: z.number().nullable().describe("Total US spot BTC ETF net flow in USD millions; negative = net outflow"),
+      ibit_usd_m: z.number().nullable().describe("IBIT net flow in USD millions, signed"),
+      fbtc_usd_m: z.number().nullable().describe("FBTC net flow in USD millions, signed"),
+      note_cn: z.string().nullable().describe("One short factual sentence in Simplified Chinese, e.g. streak context. No advice."),
+      history: z.array(z.object({
+        date: z.string().describe("Trading date YYYY-MM-DD"),
+        net_flow_usd_m: z.number().describe("That day's total net flow in USD millions, signed"),
+      })).default([]).describe("Daily net flows for recent trading days when stated, oldest first; empty if not stated"),
+      ...sourceFields,
+    })
+    .nullable(),
+  fear_greed: z
+    .object({
+      value: z.number().nullable().describe("0-100 index value"),
+      label: z.string().nullable().describe("Label as reported, e.g. Extreme Fear"),
+      updated: z.string().nullable().describe("When the reading was updated, as reported (date or datetime)"),
+      ...sourceFields,
+    })
+    .nullable(),
+  treasury: z.array(
+    z.object({
+      symbol: z.string().describe("Ticker, one of MSTR ASST XXI 3350.T MARA"),
+      btc_holdings: z.number().nullable().describe("Total BTC held, in BTC"),
+      avg_cost_usd: z.number().nullable().describe("Average purchase cost per BTC in USD if disclosed"),
+      latest_action_cn: z.string().nullable().describe("Latest disclosed buy/sell fact in Simplified Chinese with quantity and date if stated. Facts only, no advice, no signal interpretation beyond what was disclosed."),
+      action_date: z.string().nullable().describe("Date of latest action/disclosure, YYYY-MM-DD if known"),
+      ...sourceFields,
+    }),
+  ),
+  earnings: z.array(
+    z.object({
+      symbol: z.string(),
+      date: z.string().describe("Earnings date YYYY-MM-DD (US Eastern date)"),
+      timing_cn: z.string().nullable().describe("盘前 / 盘后 / 待定 if stated, else null"),
+      confirmed: z.boolean().nullable().describe("true if company-confirmed, false if estimated/TBA, null if unclear"),
+      ...sourceFields,
+    }),
+  ),
+  econ: z.array(
+    z.object({
+      name_cn: z.string().describe("Release name in Simplified Chinese, e.g. 美国PCE物价指数"),
+      datetime_et: z.string().describe("Release datetime in US Eastern, format YYYY-MM-DD HH:mm (24h)"),
+      importance: z.enum(["高", "中", "低"]).nullable(),
+      ...sourceFields,
+    }),
+  ),
+  fed: z
+    .object({
+      target_range: z.string().nullable().describe("Current federal funds target range as reported, e.g. 3.50%-3.75%"),
+      last_change_cn: z.string().nullable().describe("Last rate change fact in Simplified Chinese with date and size, e.g. 2026年12月9日降息25个基点"),
+      next_fomc_cn: z.string().nullable().describe("Next FOMC meeting dates in Simplified Chinese, e.g. 2027年1月27-28日"),
+      expectations: z.array(z.object({
+        label_cn: z.string().describe("Outcome label in Simplified Chinese, e.g. 加息25个基点 / 维持不变 / 降息25个基点"),
+        prob: z.number().describe("Market-implied probability percent 0-100 as stated"),
+      })).default([]).describe("Market-implied probabilities for the next FOMC meeting when stated; empty otherwise"),
+      expectations_cn: z.string().nullable().describe("Market-implied rate expectations for the next meeting (e.g. CME FedWatch probabilities) as a factual sentence in Simplified Chinese, including the as-of date if stated. Never present as a prediction of our own."),
+      balance_sheet_cn: z.string().nullable().describe("Fed balance sheet / QT-QE status fact in Simplified Chinese with size and date if stated"),
+      officials: z.array(
+        z.object({
+          name: z.string().describe("Official name, e.g. Kevin Warsh （凯文·沃什）"),
+          statement_cn: z.string().describe("Recent market-relevant statement summarized factually in Simplified Chinese"),
+          date: z.string().nullable().describe("Statement date YYYY-MM-DD if known"),
+          ...sourceFields,
+        }),
+      ),
+      ...sourceFields,
+    })
+    .nullable()
+    .default(null),
+  risks: z.array(
+    z.object({
+      id: z.enum(["tightening", "dollar_yen", "oil", "ai_debt"]),
+      title_cn: z.string().describe("Short risk title in Simplified Chinese"),
+      level: z.enum(["高", "中"]).describe("Risk level based on stated severity"),
+      fact_cn: z.string().describe("Confirmed facts only, with figures and dates as stated in snippets, Simplified Chinese"),
+      impact_cn: z.string().describe("Why it matters for BTC/ETH and US tech watchlist; mark any inference with 推测： prefix"),
+      next_cn: z.string().describe("Next validation point or date to watch, Simplified Chinese"),
+      ...sourceFields,
+    }),
+  ).default([]),
+  holidays: z.array(
+    z.object({
+      date: z.string().describe("US Eastern date YYYY-MM-DD"),
+      type: z.enum(["closed", "early_close"]),
+      name_cn: z.string().describe("Holiday name in Simplified Chinese"),
+      close_time_et: z.string().nullable().describe("Early close time ET HH:mm, e.g. 13:00; null for full closure"),
+      ...sourceFields,
+    }),
+  ),
+});
+
+export type Intel = z.infer<typeof intelSchema>;
+
+const quoteSchema = z.object({
+  symbol: z.string(),
+  name: z.string(),
+  price: z.number().nullable(),
+  change: z.number().nullable(),
+  changePercent: z.number().nullable(),
+  high: z.number().nullable(),
+  low: z.number().nullable(),
+  currency: z.string().nullable(),
+  marketStatus: z.string().nullable(),
+  asOf: z.string().nullable(),
+  sourceUrl: z.string().nullable(),
+  sourceLabel: z.string().nullable(),
+  history: z.array(z.object({ date: z.string(), close: z.number() })),
+  updatedAt: z.string(),
+});
+
+const dashboardResponse = z.object({
+  quotes: z.array(quoteSchema),
+  intel: intelSchema.nullable(),
+  intelUpdatedAt: z.string().nullable(),
+  quotesStatus: refreshStatusSchema,
+  intelStatus: refreshStatusSchema,
+  serverNow: z.string(),
+});
+
+export const Actions = {
+  getDashboard: defineAction({
+    description:
+      "Returns cached quotes (BTC/ETH, US watchlist, BTC treasury companies), the cached intel snapshot (ETF flows, fear & greed, treasury holdings, earnings, economic releases, NYSE holidays), and refresh status.",
+    request: z.object({}),
+    response: dashboardResponse,
+    async handler(ctx): Promise<z.infer<typeof dashboardResponse>> {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.quotes);
+      const bySymbol = new Map(rows.map((r) => [r.symbol, r]));
+      const quotes = ALL_SYMBOLS.flatMap((symbol) => {
+        const r = bySymbol.get(symbol);
+        if (!r) return [];
+        let history: { date: string; close: number }[] = [];
+        if (r.historyJson) {
+          try {
+            const parsed: unknown = JSON.parse(r.historyJson);
+            if (Array.isArray(parsed)) {
+              history = parsed.filter(
+                (p): p is { date: string; close: number } =>
+                  typeof p === "object" && p !== null &&
+                  typeof (p as { date?: unknown }).date === "string" &&
+                  typeof (p as { close?: unknown }).close === "number",
+              );
+            }
+          } catch {
+            history = [];
+          }
+        }
+        return [{
+          symbol: r.symbol,
+          name: r.name,
+          price: r.price,
+          change: r.change,
+          changePercent: r.changePercent,
+          high: r.high,
+          low: r.low,
+          currency: r.currency,
+          marketStatus: r.marketStatus,
+          asOf: r.asOf,
+          sourceUrl: r.sourceUrl,
+          sourceLabel: r.sourceLabel,
+          history,
+          updatedAt: r.updatedAt.toISOString(),
+        }];
+      });
+      const intelRows = await db.select().from(schema.intel).where(eq(schema.intel.id, 1));
+      const intelRow = intelRows[0];
+      let intel: Intel | null = null;
+      if (intelRow) {
+        try {
+          const parsed = intelSchema.safeParse(JSON.parse(intelRow.payloadJson));
+          intel = parsed.success ? parsed.data : null;
+        } catch {
+          intel = null;
+        }
+      }
+      return {
+        quotes,
+        intel,
+        intelUpdatedAt: intelRow ? intelRow.updatedAt.toISOString() : null,
+        quotesStatus: await refreshStatus(ctx, QUOTES_KEY),
+        intelStatus: await refreshStatus(ctx, INTEL_KEY),
+        serverNow: new Date().toISOString(),
+      };
+    },
+  }),
+
+  refreshDashboard: defineAction({
+    description:
+      "Refreshes market data: scope=all refreshes quotes and intel (ETF flows, fear & greed, treasury holdings, earnings/economic/holiday calendar); scope=quotes or scope=intel refreshes only that half. Failed fetches keep stored data.",
+    request: z.object({
+      scope: z.enum(["all", "quotes", "intel"]).default("all"),
+    }),
+    response: z.object({
+      quotesStatus: refreshStatusSchema,
+      intelStatus: refreshStatusSchema,
+    }),
+    async handler(ctx, args) {
+      let quotesStatus = await refreshStatus(ctx, QUOTES_KEY);
+      let intelStatus = await refreshStatus(ctx, INTEL_KEY);
+      if (args.scope === "all" || args.scope === "quotes") {
+        quotesStatus = await refreshQuotes(ctx).catch(() => refreshStatus(ctx, QUOTES_KEY));
+      }
+      if (args.scope === "all" || args.scope === "intel") {
+        intelStatus = await refreshIntel(ctx).catch(() => refreshStatus(ctx, INTEL_KEY));
+      }
+      ctx.invalidateQueries();
+      return { quotesStatus, intelStatus };
+    },
+  }),
+} satisfies ActionsModule;
+
+// ---- Quotes ----
+
+// BTC/ETH from Binance spot public mirror (data-api.binance.vision);
+// user accepted spot prices (perpetual endpoint is geo-restricted).
+async function fetchBinanceQuote(symbol: "BTC" | "ETH") {
+  const pair = `${symbol}USDT`;
+  const attempts = [
+    { label: "币安现货", base: "https://data-api.binance.vision/api/v3" },
+  ];
+  for (const a of attempts) {
+    try {
+      const [tickerRes, klinesRes] = await Promise.all([
+        fetch(`${a.base}/ticker/24hr?symbol=${pair}`, { signal: AbortSignal.timeout(8000) }),
+        fetch(`${a.base}/klines?symbol=${pair}&interval=1d&limit=30`, { signal: AbortSignal.timeout(8000) }),
+      ]);
+      if (!tickerRes.ok) continue;
+      const t = (await tickerRes.json()) as Record<string, unknown>;
+      const num = (v: unknown) => {
+        const n = typeof v === "string" ? Number(v) : typeof v === "number" ? v : NaN;
+        return Number.isFinite(n) ? n : null;
+      };
+      const price = num(t.lastPrice);
+      if (price == null) continue;
+      let history: { date: string; close: number }[] = [];
+      if (klinesRes.ok) {
+        const klines = (await klinesRes.json()) as unknown;
+        if (Array.isArray(klines)) {
+          history = klines.flatMap((k) => {
+            if (!Array.isArray(k)) return [];
+            const openTime = num(k[0]);
+            const close = num(k[4]);
+            if (openTime == null || close == null) return [];
+            const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date(openTime));
+            return [{ date, close }];
+          });
+        }
+      }
+      return {
+        symbol,
+        name: symbol === "BTC" ? "Bitcoin" : "Ethereum",
+        price,
+        change: num(t.priceChange),
+        changePercent: num(t.priceChangePercent),
+        high: num(t.highPrice),
+        low: num(t.lowPrice),
+        currency: "USDT",
+        marketStatus: null,
+        asOf: new Date().toISOString(),
+        sourceUrl: null,
+        sourceLabel: a.label,
+        historyJson: history.length ? JSON.stringify(history) : null,
+      };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function refreshQuotes(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  return refreshEach(ctx, QUOTES_KEY, {
+    items: ALL_SYMBOLS,
+    label: "行情",
+    timeoutMs: 120_000,
+    fetch: async (symbol) => {
+      if (symbol === "BTC" || symbol === "ETH") {
+        const binance = await fetchBinanceQuote(symbol).catch(() => null);
+        if (binance) return binance;
+      }
+      const result = await ctx.tool.finance_ticker(symbol, { interval: "1d" });
+      const instrument = result.content.instrument;
+      if (!instrument || instrument.price == null) {
+        throw new Error(`未取到 ${symbol} 的行情`);
+      }
+      const history = (instrument.history?.points ?? [])
+        .filter((p): p is { date: string; close: number } => p.date != null && p.close != null)
+        .slice(-30)
+        .map((p) => ({ date: p.date, close: p.close }));
+      return {
+        symbol,
+        name: instrument.name,
+        price: instrument.price,
+        change: instrument.change ?? null,
+        changePercent: instrument.change_percent ?? null,
+        high: instrument.high ?? null,
+        low: instrument.low ?? null,
+        currency: instrument.currency ?? null,
+        marketStatus: instrument.market_status ?? null,
+        asOf: instrument.as_of ?? null,
+        sourceUrl: instrument.url ?? result.content.sources[0]?.url ?? null,
+        sourceLabel: symbol === "BTC" || symbol === "ETH" ? "行情源（币安不可达）" : null,
+        historyJson: history.length ? JSON.stringify(history) : null,
+      };
+    },
+    save: async (_symbol, data) => {
+      const row = { ...data, updatedAt: new Date() };
+      await db
+        .insert(schema.quotes)
+        .values(row)
+        .onConflictDoUpdate({ target: schema.quotes.symbol, set: row });
+    },
+  });
+}
+
+// ---- Intel (web search + inference extraction) ----
+
+function beijingToday(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+async function searchBlock(ctx: Ctx, label: string, query: string): Promise<string> {
+  const result = await ctx.tool.web_search(query);
+  const lines = result.content.results.slice(0, 6).map((r, i) =>
+    `[${label}${i + 1}] title: ${r.title}\nurl: ${r.url ?? ""}\nsource: ${r.source ?? ""}\nsnippet: ${(r.snippet ?? "").slice(0, 900)}`,
+  );
+  return `## ${label}\n${lines.join("\n\n")}`;
+}
+
+function refreshIntel(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  return refreshData<Intel>(ctx, INTEL_KEY, {
+    label: "日历与资金数据",
+    timeoutMs: 300_000,
+    isEmpty: (d) =>
+      d.etf == null && d.fear_greed == null && d.treasury.length === 0 &&
+      d.earnings.length === 0 && d.econ.length === 0 && d.holidays.length === 0,
+    fetch: async () => {
+      const today = beijingToday();
+      const monthYear = new Intl.DateTimeFormat("en-US", {
+        timeZone: "Asia/Shanghai", month: "long", year: "numeric",
+      }).format(new Date());
+      const blocks = await Promise.all([
+        searchBlock(ctx, "ETF资金流",
+          `US spot Bitcoin ETF daily net flow latest trading day and previous days this week IBIT FBTC inflow outflow ${today}`),
+        searchBlock(ctx, "恐惧贪婪指数",
+          `crypto fear and greed index today value ${today}`),
+        searchBlock(ctx, "财库公司持仓",
+          `Strategy MSTR Strive ASST Twenty One XXI Metaplanet MARA Bitcoin holdings total BTC latest purchase or sale disclosure ${monthYear}`),
+        searchBlock(ctx, "财报日期",
+          `AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR next earnings date upcoming`),
+        searchBlock(ctx, "经济数据日历",
+          `US economic calendar next two weeks PCE CPI GDP jobs report Federal Reserve FOMC release dates times Eastern ${today}`),
+        searchBlock(ctx, "美股休市日历",
+          `NYSE Nasdaq market holidays early close schedule next 60 days from ${today}`),
+        searchBlock(ctx, "美联储利率与FOMC",
+          `Federal Reserve federal funds target rate range current last rate change next FOMC meeting dates CME FedWatch probability next meeting ${today}`),
+        searchBlock(ctx, "美联储资产负债表",
+          `Federal Reserve balance sheet size QT quantitative tightening runoff status latest ${today}`),
+        searchBlock(ctx, "全球央行紧缩",
+          `Bank of Japan policy rate ECB deposit rate US 10 year treasury yield level global central bank tightening latest ${monthYear}`),
+        searchBlock(ctx, "美元日元",
+          `US dollar index DXY level USD JPY level Japan intervention carry trade unwind risk latest ${monthYear}`),
+        searchBlock(ctx, "霍尔木兹油价",
+          `Strait of Hormuz tanker attack Brent crude oil price latest ${monthYear}`),
+        searchBlock(ctx, "AI债务信用",
+          `Oracle free cash flow debt CDS CoreWeave CDS AI data center debt credit stress latest ${monthYear}`),
+        searchBlock(ctx, "美联储官员表态",
+          `Kevin Warsh Federal Reserve Chair officials recent statements interest rates inflation ${monthYear} upcoming Fed speeches schedule`),
+      ]);
+      const prompt = [
+        `Today is ${today} (Asia/Shanghai). Extract structured financial-calendar facts from the search results below.`,
+        `Rules: only include facts explicitly stated in the snippets; use null / empty arrays when not stated; never guess a date, number, or holding.`,
+        `Copy source_url and source_title exactly from the result each fact came from.`,
+        `etf: the most recent US spot BTC ETF daily net flow figure (signed USD millions); etf.history lists each recent trading day net flow explicitly stated in snippets, oldest first.`,
+        `fear_greed: the most recent crypto fear & greed reading (prefer CoinMarketCap if present).`,
+        `treasury: one entry per company among MSTR, ASST, XXI, 3350.T (Metaplanet), MARA when holdings or a recent disclosed buy/sell is stated. latest_action_cn states the disclosed fact only.`,
+        `earnings: next upcoming earnings date per ticker among AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR, only dates on/after ${today}.`,
+        `econ: major US releases (PCE, CPI, PPI, GDP, jobs report, retail sales, FOMC decision, Fed speeches only if major) scheduled within the next 21 days from ${today}, with Eastern datetime. Convert any stated time to US Eastern 24h.`,
+        `holidays: NYSE/Nasdaq full closures and early closes within the next 60 days from ${today}.`,
+        `fed: current target range, last change, next FOMC dates, market-implied expectations (label source and as-of date in the sentence; fill expectations[] with each stated outcome probability and keep expectations_cn as the sourced sentence; if no probability figure is stated, leave both empty/null), balance sheet/QT-QE status, and up to 4 recent statements by Fed officials (Chair Kevin Warsh first; Warsh has been Fed Chair since 2026-05-22, succeeding Jerome Powell — never refer to Powell as the current chair) from the last 14 days.`,
+        `econ: also include upcoming Fed speeches/events by major officials within the next 21 days when a date and Eastern time are stated, named like 美联储主席沃什讲话.`,
+        `risks: exactly one entry per id when snippets state relevant facts: tightening (BOJ/ECB/Fed policy rates, market-implied probability of a hike at the next Fed meeting, US 10Y yield level), dollar_yen (DXY level/streak, USD/JPY level, intervention and carry-unwind tail risk), oil (Hormuz tanker attacks, Brent price, oil-inflation-hike chain), ai_debt (Oracle/CoreWeave FCF, debt, CDS levels, AI capex financing cost). fact_cn contains only confirmed facts with figures/dates; impact_cn explains relevance to BTC/ETH and ANT/NVDA/MU watchlist and prefixes inference with 推测：; next_cn gives the next validation point/date. Omit an id only if snippets state nothing about it.`,
+        `Write Chinese text fields in Simplified Chinese. Do not include any investment advice, price predictions, or buy/sell recommendations anywhere.`,
+        ``,
+        blocks.join("\n\n"),
+      ].join("\n");
+      return ctx.inference.complete(prompt, { schema: intelSchema, timeout_secs: 240 });
+    },
+    save: async (data) => {
+      const row = { id: 1, payloadJson: JSON.stringify(data), updatedAt: new Date() };
+      await db
+        .insert(schema.intel)
+        .values(row)
+        .onConflictDoUpdate({ target: schema.intel.id, set: row });
+    },
+  });
+}
