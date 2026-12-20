@@ -570,9 +570,13 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
     .sort((a, b) => a.date.localeCompare(b.date) || (a.timeBj || "24:00").localeCompare(b.timeBj || "24:00"));
 
   if (items.length === 0) {
+    const stale = (["earnings", "econ", "holidays"] as const)
+      .map((k) => staleSectionLabel(intel, k))
+      .find(Boolean);
     return (
       <section className="rounded-[var(--radius)] bg-[var(--surface)] p-4">
-        <p className="text-sm text-[var(--dim)]">{refreshing ? "刷新中…" : "暂无数据"}</p>
+        <p className="text-sm text-[var(--dim)]">{refreshing ? "刷新中…" : "暂无即将到来的事件"}</p>
+        {stale && <p className="mt-1 text-xs font-medium text-[var(--amber)]">{stale}</p>}
       </section>
     );
   }
@@ -592,6 +596,14 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
         <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-full align-middle" style={{ background: "#ff8a2a" }} />美联储</span>
         <span>时间均为北京时间</span>
       </div>
+      {([["earnings", "财报"], ["econ", "经济数据"], ["holidays", "休市日历"]] as const).map(
+        ([key, label]) => {
+          const stale = staleSectionLabel(intel, key);
+          return stale ? (
+            <p key={key} className="text-xs font-medium text-[var(--amber)]">{label}{stale}</p>
+          ) : null;
+        },
+      )}
       {groups.map((grp) => (
         <div key={grp.label}>
           <h3 className="pt-3 pb-1 text-sm font-semibold text-[var(--dim)]">{grp.label}</h3>
@@ -832,6 +844,9 @@ function FedSection({ intel, refreshing }: { intel: Intel | null; refreshing: bo
   return (
     <section className="rounded-[var(--radius)] bg-[var(--surface)] p-4">
       <p className="text-sm text-[var(--dim)]">现任主席：<span className="font-medium text-[var(--text)]">凯文·沃什（Kevin Warsh）</span>，2026年5月22日就任</p>
+      {staleSectionLabel(intel, "fed") && (
+        <p className="mt-1 text-xs font-medium text-[var(--amber)]">{staleSectionLabel(intel, "fed")}</p>
+      )}
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         <div className="rounded-xl bg-[var(--surface-2)] p-3">
           <div className="text-xs text-[var(--dim)]">联邦基金目标利率区间</div>
@@ -1378,6 +1393,11 @@ export function App() {
                         : `更新于 ${fmtBj(intel.fear_greed.updated)}（北京时间）`
                       : ""}
                   </div>
+                  {staleSectionLabel(intel, "fear_greed") && (
+                    <div className="mt-1 text-center text-xs font-medium text-[var(--amber)]">
+                      {staleSectionLabel(intel, "fear_greed")}
+                    </div>
+                  )}
                   <div className="text-center">
                     <SourceLink title={intel.fear_greed.source_title} url={intel.fear_greed.source_url} />
                   </div>

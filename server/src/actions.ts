@@ -184,6 +184,36 @@ function sanitizeIntelUrls<T>(value: T): T {
   return value;
 }
 
+// Calendar sections only ever describe upcoming events, so past entries are
+// pruned instead of lingering in storage: earnings keep a 2-day grace
+// (just-reported), econ/holidays keep today (US Eastern) onward. Entries
+// with unparseable dates are dropped — they can't be shown as upcoming.
+function etTodayStr(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
+}
+function shiftDateStr(dateStr: string, days: number): string {
+  const [y = 1970, m = 1, d = 1] = dateStr.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function pruneEarnings<T extends { date: string }>(rows: T[]): T[] {
+  const cutoff = shiftDateStr(etTodayStr(), -2);
+  return rows.filter((r) => DATE_RE.test(r.date) && r.date >= cutoff);
+}
+function pruneEcon<T extends { datetime_et: string }>(rows: T[]): T[] {
+  const today = etTodayStr();
+  return rows.filter((r) => {
+    const date = r.datetime_et.slice(0, 10);
+    return DATE_RE.test(date) && date >= today;
+  });
+}
+function pruneHolidays<T extends { date: string }>(rows: T[]): T[] {
+  const today = etTodayStr();
+  return rows.filter((r) => DATE_RE.test(r.date) && r.date >= today);
+}
+
 const quoteSchema = z.object({
   symbol: z.string(),
   name: z.string(),
@@ -262,7 +292,15 @@ export const Actions = {
       if (intelRow) {
         try {
           const parsed = intelSchema.safeParse(JSON.parse(intelRow.payloadJson));
-          intel = parsed.success ? sanitizeIntelUrls(parsed.data) : null;
+          if (parsed.success) {
+            const clean = sanitizeIntelUrls(parsed.data);
+            intel = {
+              ...clean,
+              earnings: pruneEarnings(clean.earnings),
+              econ: pruneEcon(clean.econ),
+              holidays: pruneHolidays(clean.holidays),
+            };
+          }
         } catch {
           intel = null;
         }
@@ -647,15 +685,23 @@ function refreshIntel(ctx: Ctx) {
         r.impact_cn.trim() !== "" && r.next_cn.trim() !== "";
       const freshTreasury = data.treasury.filter(treasuryHasData);
       const freshRisks = data.risks.filter(riskHasData);
+      // Calendar freshness counts only events still upcoming; an extraction
+      // of purely past events is not new data. Empty calendar extraction
+      // (search failed or model found nothing) retains the pruned old list
+      // without refreshing its stamp, so it ages into the stale label —
+      // only an explicit cleared[] confirms "no upcoming events".
+      const freshEarnings = pruneEarnings(data.earnings);
+      const freshEcon = pruneEcon(data.econ);
+      const freshHolidays = pruneHolidays(data.holidays);
       const freshSections: Record<(typeof INTEL_SECTIONS)[number], boolean> = {
         etf: etfHasData(data.etf),
         fear_greed: data.fear_greed?.value != null,
         treasury: freshTreasury.length > 0,
-        earnings: data.earnings.length > 0,
-        econ: data.econ.length > 0,
+        earnings: freshEarnings.length > 0,
+        econ: freshEcon.length > 0,
         fed: !fedEmpty(data.fed),
         risks: freshRisks.length > 0,
-        holidays: data.holidays.length > 0,
+        holidays: freshHolidays.length > 0,
       };
       // Explicitly-cleared sections count as fresh information too, but a
       // section that also brought new data is never cleared by the same run.
@@ -669,6 +715,9 @@ function refreshIntel(ctx: Ctx) {
           ...data,
           etf: etfHasData(data.etf) ? data.etf : null,
           treasury: freshTreasury,
+          earnings: freshEarnings,
+          econ: freshEcon,
+          holidays: freshHolidays,
           risks: freshRisks,
         };
       } else {
@@ -720,11 +769,11 @@ function refreshIntel(ctx: Ctx) {
           fear_greed:
             data.fear_greed?.value != null ? data.fear_greed : prev.fear_greed,
           treasury: [...treasuryBySymbol.values()],
-          earnings: data.earnings.length ? data.earnings : prev.earnings,
-          econ: data.econ.length ? data.econ : prev.econ,
+          earnings: freshEarnings.length ? freshEarnings : pruneEarnings(prev.earnings),
+          econ: freshEcon.length ? freshEcon : pruneEcon(prev.econ),
           fed: fedEmpty(data.fed) ? prev.fed : data.fed,
           risks,
-          holidays: data.holidays.length ? data.holidays : prev.holidays,
+          holidays: freshHolidays.length ? freshHolidays : pruneHolidays(prev.holidays),
         };
       }
       // Apply explicit clears: drop the retained old value for sections
