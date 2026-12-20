@@ -84,7 +84,7 @@ function sectionAgeLabel(intel: Intel | null, key: string): string | null {
   if (!iso || !Date.parse(iso)) return null;
   const state = intel?.section_state?.[key];
   const stateCn =
-    state === "cleared" ? "已确认无后续事件 · "
+    state === "cleared" ? "来源已撤回 / 不再适用 · "
     : state === "failed" ? "上次搜索失败，未验证 · "
     : state === "expired" ? "事件已自然过期 · "
     : "";
