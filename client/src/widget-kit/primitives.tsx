@@ -228,6 +228,11 @@ export function Media({
 }) {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
+  // A new src starts fresh: previous load/failure must not stick to it.
+  useEffect(() => {
+    setLoaded(false);
+    setFailed(false);
+  }, [src]);
   return (
     <div
       className="widget-media"

@@ -41,6 +41,11 @@ export interface ScreenData {
   sourceLine: string;
 }
 
+// Data screens redraw in place when ScreenData changes; the scene itself
+// only rebuilds on day/night switch, so characters/camera never reset.
+type DrawScreen = (g: CanvasRenderingContext2D, s: ScreenData) => void;
+type RegisterTexture = (tex: THREE.CanvasTexture, draw: DrawScreen) => THREE.CanvasTexture;
+
 interface Props {
   day: boolean;
   crew: Crew3DInput[];
@@ -154,19 +159,29 @@ function screenPlane(w: number, h: number, tex: THREE.Texture): THREE.Mesh {
   return mesh;
 }
 
+const boxGeoCache = new Map<string, THREE.BoxGeometry>();
+const boxMatCache = new Map<string, THREE.MeshStandardMaterial>();
 function box(
   w: number, h: number, d: number, color: number,
   opts: { rough?: number; metal?: number; emissive?: number; emissiveIntensity?: number } = {},
 ): THREE.Mesh {
-  const mat = new THREE.MeshStandardMaterial({
-    color,
-    roughness: opts.rough ?? 0.75,
-    metalness: opts.metal ?? 0.05,
-    ...(opts.emissive != null
-      ? { emissive: opts.emissive, emissiveIntensity: opts.emissiveIntensity ?? 1 }
-      : {}),
-  });
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  const geoKey = `${w}|${h}|${d}`;
+  let geo = boxGeoCache.get(geoKey);
+  if (!geo) { geo = new THREE.BoxGeometry(w, h, d); boxGeoCache.set(geoKey, geo); }
+  const matKey = `${color}|${opts.rough ?? 0.75}|${opts.metal ?? 0.05}|${opts.emissive ?? ""}|${opts.emissiveIntensity ?? ""}`;
+  let mat = boxMatCache.get(matKey);
+  if (!mat) {
+    mat = new THREE.MeshStandardMaterial({
+      color,
+      roughness: opts.rough ?? 0.75,
+      metalness: opts.metal ?? 0.05,
+      ...(opts.emissive != null
+        ? { emissive: opts.emissive, emissiveIntensity: opts.emissiveIntensity ?? 1 }
+        : {}),
+    });
+    boxMatCache.set(matKey, mat);
+  }
+  const mesh = new THREE.Mesh(geo, mat);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
@@ -249,8 +264,7 @@ const WORKSTATIONS: Record<string, { x: number; z: number }> = {
   孙宇晨: { x: 5.45, z: -1.05 },
 };
 
-function monitorTexture(name: string, color: string, s: ScreenData): THREE.Texture {
-  return canvasTexture(320, 200, (g) => {
+function drawMonitor(g: CanvasRenderingContext2D, name: string, color: string, s: ScreenData): void {
     g.fillStyle = "#0b2148";
     g.fillRect(0, 0, 320, 200);
     g.fillStyle = color;
@@ -305,12 +319,17 @@ function monitorTexture(name: string, color: string, s: ScreenData): THREE.Textu
       if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
     });
     g.stroke();
-  });
 }
 
-function makeWorkstation(name: string, color: string, s: ScreenData): THREE.Group {
+function monitorTexture(name: string, color: string, s: ScreenData): THREE.CanvasTexture {
+  return canvasTexture(320, 200, (g) => drawMonitor(g, name, color, s));
+}
+
+function makeWorkstation(name: string, color: string, s: ScreenData, register?: RegisterTexture): THREE.Group {
   const grp = new THREE.Group();
-  const desk = makeDesk(monitorTexture(name, color, s));
+  const monTex = monitorTexture(name, color, s);
+  register?.(monTex, (g, ss) => drawMonitor(g, name, color, ss));
+  const desk = makeDesk(monTex);
   desk.traverse((o) => { o.userData.monitorOf = name; });
   grp.add(desk);
   // exactly one monitor per workstation (no duplicate/overlapping screens)
@@ -348,7 +367,7 @@ function makeWorkstation(name: string, color: string, s: ScreenData): THREE.Grou
     new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: 0.5 }),
   );
   mug.position.set(-0.55, 0.72, 0.12);
-  mug.castShadow = true;
+  mug.castShadow = false;
   grp.add(mug);
   if (name === "财库公司") {
     const coin = new THREE.Mesh(
@@ -363,7 +382,7 @@ function makeWorkstation(name: string, color: string, s: ScreenData): THREE.Grou
       new THREE.MeshStandardMaterial({ color: 0xeaf1ff, roughness: 0.35, metalness: 0.4 }),
     );
     rocket.position.set(0.55, 0.82, 0.1);
-    rocket.castShadow = true;
+    rocket.castShadow = false;
     grp.add(rocket);
   }
   return grp;
@@ -395,7 +414,7 @@ function makeCharacter(colorCss: string, name = ""): CharRig {
     pivot.position.set(x, 0.36, 0);
     const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.075, 0.2, 4, 10), legMat);
     leg.position.y = -0.17;
-    leg.castShadow = true;
+    leg.castShadow = false;
     pivot.add(leg);
     const shoe = box(0.15, 0.07, 0.24, name === "性感女秘书" ? 0xd92d20 : 0xeaf1ff);
     if (name === "性感女秘书") {
@@ -436,7 +455,7 @@ function makeCharacter(colorCss: string, name = ""): CharRig {
       new THREE.MeshStandardMaterial({ color: 0x8e2a4d, roughness: 0.7 }),
     );
     skirt.position.y = 0.47;
-    skirt.castShadow = true;
+    skirt.castShadow = false;
     body.add(skirt);
   }
   if (name === "gqy") {
@@ -460,7 +479,7 @@ function makeCharacter(colorCss: string, name = ""): CharRig {
     pivot.position.set(x, 0.8, 0);
     const arm = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.24, 4, 10), armMat);
     arm.position.y = -0.18;
-    arm.castShadow = true;
+    arm.castShadow = false;
     pivot.add(arm);
     const hand = new THREE.Mesh(
       new THREE.SphereGeometry(0.07, 10, 8),
@@ -555,8 +574,7 @@ function makeCharacter(colorCss: string, name = ""): CharRig {
 }
 
 // ---------- screens ----------
-function bigScreenTexture(s: ScreenData): THREE.Texture {
-  return canvasTexture(1024, 320, (g) => {
+function drawBigScreen(g: CanvasRenderingContext2D, s: ScreenData): void {
     g.fillStyle = "#050f22";
     g.fillRect(0, 0, 1024, 320);
     g.strokeStyle = "#ff8a2a";
@@ -587,11 +605,13 @@ function bigScreenTexture(s: ScreenData): THREE.Texture {
     g.fillStyle = "#cfe2ff";
     fitLine(g, s.ethLine, 36, 290, 480, { size: 33 });
     fitLine(g, s.fgLine, 545, 290, 443, { size: 33 });
-  });
 }
 
-function bossScreenTexture(s: ScreenData): THREE.Texture {
-  return canvasTexture(1200, 340, (g) => {
+function bigScreenTexture(s: ScreenData): THREE.CanvasTexture {
+  return canvasTexture(1024, 320, (g) => drawBigScreen(g, s));
+}
+
+function drawBossScreen(g: CanvasRenderingContext2D, s: ScreenData): void {
     g.fillStyle = "#050f22";
     g.fillRect(0, 0, 1200, 340);
     g.strokeStyle = "#ff8a2a";
@@ -610,11 +630,13 @@ function bossScreenTexture(s: ScreenData): THREE.Texture {
     fitText(g, s.nextEventLine, 36, 252, 1128, { size: 34, maxLines: 2 });
     g.fillStyle = "#93a7c9";
     fitLine(g, s.tasksLine, 36, 322, 1128, { size: 31, weight: 500 });
-  });
 }
 
-function tileWallTexture(s: ScreenData): THREE.Texture {
-  return canvasTexture(1400, 340, (g) => {
+function bossScreenTexture(s: ScreenData): THREE.CanvasTexture {
+  return canvasTexture(1200, 340, (g) => drawBossScreen(g, s));
+}
+
+function drawTileWall(g: CanvasRenderingContext2D, s: ScreenData): void {
     g.fillStyle = "#071426";
     g.fillRect(0, 0, 1400, 340);
     const cols = 7;
@@ -635,11 +657,13 @@ function tileWallTexture(s: ScreenData): THREE.Texture {
       fitLine(g, t.pctText, x + cw / 2, y + 132, cw - 28, { size: 40, weight: 700 });
       g.textAlign = "left";
     });
-  });
 }
 
-function fedTexture(s: ScreenData): THREE.Texture {
-  return canvasTexture(720, 340, (g) => {
+function tileWallTexture(s: ScreenData): THREE.CanvasTexture {
+  return canvasTexture(1400, 340, (g) => drawTileWall(g, s));
+}
+
+function drawFed(g: CanvasRenderingContext2D, s: ScreenData): void {
     g.fillStyle = "#050f22";
     g.fillRect(0, 0, 720, 340);
     g.strokeStyle = "#3d6db3";
@@ -653,11 +677,13 @@ function fedTexture(s: ScreenData): THREE.Texture {
     fitLine(g, "主席 凯文·沃什", 36, 232, 648, { size: 40 });
     g.fillStyle = "#93a7c9";
     fitText(g, s.fedLine, 36, 284, 648, { size: 34, weight: 500, maxLines: 2 });
-  });
 }
 
-function calendarTexture(s: ScreenData): THREE.Texture {
-  return canvasTexture(560, 400, (g) => {
+function fedTexture(s: ScreenData): THREE.CanvasTexture {
+  return canvasTexture(720, 340, (g) => drawFed(g, s));
+}
+
+function drawCalendar(g: CanvasRenderingContext2D, s: ScreenData): void {
     g.fillStyle = "#0a1e40";
     g.fillRect(0, 0, 560, 400);
     g.strokeStyle = "#2b4d85";
@@ -676,7 +702,10 @@ function calendarTexture(s: ScreenData): THREE.Texture {
     }
     g.fillStyle = "#93a7c9";
     fitText(g, s.calendarLine, 34, 348, 492, { size: 32, weight: 500, maxLines: 2 });
-  });
+}
+
+function calendarTexture(s: ScreenData): THREE.CanvasTexture {
+  return canvasTexture(560, 400, (g) => drawCalendar(g, s));
 }
 
 function labelTexture(text: string): THREE.Texture {
@@ -733,16 +762,26 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
   const bubbleRefs = useRef(new Map<string, HTMLButtonElement>());
   const stateRef = useRef({ floor, zoom, onSelect, crew, onPatrolStatus });
   stateRef.current = { floor, zoom, onSelect, crew, onPatrolStatus };
-  // Rebuild the scene when the underlying data snapshot changes.
-  const dataKey = `${day ? "day" : "night"}|${screen.btcPrice}|${screen.tiles.map((t) => t.pctText).join(",")}|${screen.fedRate}|${screen.vaultLine}`;
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
+  const redrawRef = useRef<{ tex: THREE.CanvasTexture; draw: DrawScreen }[]>([]);
+  // Data changes only repaint the screen textures (below); the scene
+  // rebuilds solely on day/night switch.
+  const screenKey = JSON.stringify(screen);
 
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
+    const redrawables: { tex: THREE.CanvasTexture; draw: DrawScreen }[] = [];
+    const register: RegisterTexture = (tex, draw) => {
+      redrawables.push({ tex, draw });
+      return tex;
+    };
+    redrawRef.current = redrawables;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -762,7 +801,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     const moon = new THREE.DirectionalLight(day ? 0xfff2d8 : 0xcfe2ff, day ? 2.1 : 1.5);
     moon.position.set(10, 18, 12);
     moon.castShadow = true;
-    moon.shadow.mapSize.set(2048, 2048);
+    moon.shadow.mapSize.set(1024, 1024);
     moon.shadow.camera.left = -11;
     moon.shadow.camera.right = 11;
     moon.shadow.camera.top = 15;
@@ -1087,7 +1126,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
 
     // ---------- 4F: boss floor (gqy) ----------
     const b4 = FLOOR_BASE["4F"];
-    const bossScreen = screenPlane(6.2, 2.1, bossScreenTexture(screen));
+    const bossScreen = screenPlane(6.2, 2.1, register(bossScreenTexture(screen), drawBossScreen));
     place(bossScreen, 1.55, b4 + 1.52, -0.36);
     building.add(bossScreen);
     building.add(place(box(6.4, 2.28, 0.1, 0x0d1a33), 1.55, b4 + 1.52, -0.55));
@@ -1138,7 +1177,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
 
     // ---------- 3F: command screen ----------
     const b3 = FLOOR_BASE["3F"];
-    const bigScreen = screenPlane(6.6, 2.06, bigScreenTexture(screen));
+    const bigScreen = screenPlane(6.6, 2.06, register(bigScreenTexture(screen), drawBigScreen));
     place(bigScreen, 1.7, b3 + 1.42, -0.36);
     building.add(bigScreen);
     building.add(place(box(6.8, 2.24, 0.1, 0x0d1a33), 1.7, b3 + 1.42, -0.55));
@@ -1150,7 +1189,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
 
     // ---------- 2F: trading hall ----------
     const b2 = FLOOR_BASE["2F"];
-    const tiles = screenPlane(7.7, 1.87, tileWallTexture(screen));
+    const tiles = screenPlane(7.7, 1.87, register(tileWallTexture(screen), drawTileWall));
     place(tiles, -1.55, b2 + 1.42, -0.36);
     building.add(tiles);
     building.add(place(box(7.9, 2.03, 0.1, 0x0d1a33), -1.55, b2 + 1.42, -0.55));
@@ -1186,7 +1225,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
           new THREE.MeshStandardMaterial({ color: 0xf0b90b, metalness: 0.8, roughness: 0.28 }),
         );
         c.position.set(x, b2 + 0.04 + i * 0.075, z);
-        c.castShadow = true;
+        c.castShadow = false;
         building.add(c);
       }
     });
@@ -1211,11 +1250,11 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       building.add(place(box(0.38, 0.14, 0.38, 0x3d6db3), x, b1 + 0.11, 1.58));
     });
     // freestanding boards flanking the door, forward of the slab shadow line
-    const fed = screenPlane(3.5, 1.62, fedTexture(screen));
+    const fed = screenPlane(3.5, 1.62, register(fedTexture(screen), drawFed));
     place(fed, -3.6, b1 + 1.78, 0.85);
     building.add(fed);
     building.add(place(box(3.66, 1.78, 0.1, 0x0d1a33), -3.6, b1 + 1.78, 0.74));
-    const cal = screenPlane(2.35, 1.68, calendarTexture(screen));
+    const cal = screenPlane(2.35, 1.68, register(calendarTexture(screen), drawCalendar));
     place(cal, 3.05, b1 + 1.78, 0.85);
     building.add(cal);
     building.add(place(box(2.52, 1.84, 0.1, 0x0d1a33), 3.05, b1 + 1.78, 0.74));
@@ -1350,7 +1389,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
         ? new THREE.Vector3(ws.x, base, ws.z + (input.name === "gqy" ? 0.92 : 0.58))
         : new THREE.Vector3(0, base, 1);
       if (ws) {
-        const station = makeWorkstation(input.name, input.color, screen);
+        const station = makeWorkstation(input.name, input.color, screen, register);
         if (input.name === "gqy") station.scale.setScalar(1.48);
         place(station, ws.x, base, ws.z);
         station.userData.crewId = input.id;
@@ -1762,9 +1801,9 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     const headWorld = new THREE.Vector3();
     const projected = new THREE.Vector3();
 
+    let running = false;
     const tick = () => {
-      raf = requestAnimationFrame(tick);
-      if (document.hidden) return;
+      if (document.hidden) { running = false; return; }
       const dt = Math.min(clock.getDelta(), 0.05);
       elapsed += dt;
       const { floor: curFloor, zoom: zoomProp } = stateRef.current;
@@ -1989,13 +2028,24 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
         p.btn.style.pointerEvents = p.behind ? "none" : "";
         p.btn.style.zIndex = String(20 + Math.round((1 - p.z) * 10));
       }
+      raf = requestAnimationFrame(tick);
     };
-    tick();
+    const start = () => {
+      if (running || document.hidden) return;
+      running = true;
+      clock.getDelta(); // swallow the hidden gap
+      raf = requestAnimationFrame(tick);
+    };
+    const onVisibility = () => { if (!document.hidden) start(); };
+    document.addEventListener("visibilitychange", onVisibility);
+    start();
 
     return () => {
       stateRef.current.onPatrolStatus?.(null);
       window.clearInterval(signTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
       cancelAnimationFrame(raf);
+      if (redrawRef.current === redrawables) redrawRef.current = [];
       ro.disconnect();
       elDom.removeEventListener("pointerdown", onPointerDown);
       elDom.removeEventListener("pointermove", onPointerMove);
@@ -2018,7 +2068,17 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       mount.removeChild(renderer.domElement);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dataKey]);
+  }, [day]);
+
+  // Repaint data screens in place when the snapshot changes.
+  useEffect(() => {
+    for (const r of redrawRef.current) {
+      const g = (r.tex.image as HTMLCanvasElement).getContext("2d");
+      if (!g) continue;
+      r.draw(g, screenRef.current);
+      r.tex.needsUpdate = true;
+    }
+  }, [screenKey]);
 
   return (
     <div className="relative h-full w-full overflow-hidden">

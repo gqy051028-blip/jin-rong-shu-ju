@@ -104,7 +104,9 @@ function daysUntil(dateStr: string): number {
 // ---------- chart pieces ----------
 
 function SourceLink({ title, url }: { title?: string | null; url?: string | null }) {
-  if (!url) return null;
+  // Only http(s) source links render; anything else (e.g. a javascript: URL
+  // slipped through extraction) is dropped.
+  if (!url || !/^https?:\/\//i.test(url)) return null;
   let host = title ?? "";
   if (!host) {
     try { host = new URL(url).hostname.replace(/^www\./, ""); } catch { host = "来源"; }
@@ -300,19 +302,43 @@ function marketDays(holidays: Intel["holidays"], count = 10): MarketDay[] {
 }
 
 function MarketStrip({ intel }: { intel: Intel | null }) {
-  const days = useMemo(() => marketDays(intel?.holidays ?? []), [intel]);
-  const next = days.find((d) => d.status !== "closed");
+  // Recompute against the clock every minute so 未开盘/盘中/已收盘 and the
+  // date strip stay right while the page sits open across a session boundary.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(t);
+  }, []);
+  const minute = Math.floor(nowMs / 60_000);
+  const days = useMemo(
+    () => marketDays(intel?.holidays ?? []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [intel, minute],
+  );
+  const sessions = days.filter(
+    (d): d is MarketDay & { openBj: Date; closeBj: Date } => d.openBj != null && d.closeBj != null,
+  );
+  const current = sessions.find((d) => nowMs >= d.openBj.getTime() && nowMs < d.closeBj.getTime());
+  const next = sessions.find((d) => d.openBj.getTime() > nowMs);
   return (
     <section className="mt-4 rounded-[var(--radius)] bg-[var(--surface)] p-4">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <h2 className="text-base font-semibold">美股开市</h2>
-        {next?.openBj ? (
+        {current ? (
+          <p className="text-sm text-[var(--dim)]">
+            美股<span className="font-medium text-[var(--up)]">盘中</span>：北京时间{" "}
+            <span className="num font-medium text-[var(--text)]">
+              {bjDateFmt.format(current.closeBj)} {bjFmt.format(current.closeBj).split(" ").pop()}
+            </span>{" "}
+            {current.status === "early" ? "提前收盘" : "收盘"}
+          </p>
+        ) : next ? (
           <p className="text-sm text-[var(--dim)]">
             下一交易时段：北京时间{" "}
             <span className="num font-medium text-[var(--text)]">
               {bjDateFmt.format(next.openBj)} {bjFmt.format(next.openBj).split(" ").pop()}
             </span>{" "}
-            开盘{next.status === "early" && next.closeBj ? `，${bjFmt.format(next.closeBj)} 提前收盘` : ""}
+            开盘{next.status === "early" ? `，${bjFmt.format(next.closeBj)} 提前收盘` : ""}
           </p>
         ) : (
           <p className="text-sm text-[var(--dim)]">未来几天无交易日</p>
@@ -897,19 +923,51 @@ const FLOOR_INFO: Record<Exclude<FloorId, "all">, { title: string; desc: string;
 export function App() {
   const queryClient = useQueryClient();
   const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api.getDashboard({}) });
+  const [throttleNotice, setThrottleNotice] = useState<string | null>(null);
+  const autoRetryRef = useRef(0);
   const refresh = useMutation({
-    mutationFn: (scope: "all" | "quotes" | "intel") => api.refreshDashboard({ scope }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
+    mutationFn: (args: { scope: "all" | "quotes" | "intel"; manual?: boolean }) =>
+      api.refreshDashboard({ scope: args.scope }),
+    onError: (_err, args) => {
+      // Startup auto-refresh gets up to 2 delayed retries; the error banner
+      // stays visible meanwhile.
+      if (!args.manual && autoRetryRef.current < 2) {
+        autoRetryRef.current += 1;
+        window.setTimeout(() => refresh.mutate(args), 15_000);
+      }
+    },
+    onSuccess: (result, args) => {
+      autoRetryRef.current = 0;
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      if (args.manual && (result.throttled.quotes || result.throttled.intel)) {
+        setThrottleNotice(
+          result.throttled.intel
+            ? "刚刷新过：日历与资金数据 30 分钟内不重复刷新，行情已是最新。"
+            : "刚刷新过：行情 60 秒内不重复刷新，已是最新。",
+        );
+      } else if (args.manual) {
+        setThrottleNotice(null);
+      }
+    },
   });
   const autoRef = useRef(false);
   const data = dashboard.data;
   useEffect(() => {
     if (!data || autoRef.current) return;
     autoRef.current = true;
-    const newest = data.quotes.reduce((m, q) => Math.max(m, Date.parse(q.updatedAt) || 0), 0);
-    const stale = data.quotes.length === 0 || Date.now() - newest > 30 * 60_000;
-    if (stale) refresh.mutate(data.intel ? "quotes" : "all");
-    else if (!data.intel) refresh.mutate("intel");
+    // Check every expected symbol individually: a missing or stale one
+    // triggers a quotes refresh even if the rest are fresh.
+    const EXPECTED = ["BTC", "ETH", ...MAG7, ...PICKS, "ASST", "XXI", "3350.T", "MARA"];
+    const bySym = new Map(data.quotes.map((q) => [q.symbol, q]));
+    const quotesStale = EXPECTED.some((sym) => {
+      const q = bySym.get(sym);
+      return !q || Date.now() - (Date.parse(q.updatedAt) || 0) > 30 * 60_000;
+    });
+    const intelAt = data.intelUpdatedAt ? Date.parse(data.intelUpdatedAt) : 0;
+    const intelStale = !data.intel || !intelAt || Date.now() - intelAt > 12 * 3600_000;
+    if (quotesStale && intelStale) refresh.mutate({ scope: "all" });
+    else if (quotesStale) refresh.mutate({ scope: "quotes" });
+    else if (intelStale) refresh.mutate({ scope: "intel" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
 
@@ -1094,7 +1152,7 @@ export function App() {
             ),
           )}
           <button
-            onClick={() => refresh.mutate("all")}
+            onClick={() => refresh.mutate({ scope: "all", manual: true })}
             disabled={refreshing}
             className="ml-auto shrink-0 whitespace-nowrap rounded-lg bg-[#ff8a2a] px-2 py-1.5 text-[13px] font-semibold text-[#1a0e00] disabled:opacity-50"
           >
@@ -1104,8 +1162,23 @@ export function App() {
         <p className="num pt-1 text-xs text-[var(--dim)]">
           {quotesUpdated ? `行情更新于 ${quotesUpdated}（北京时间）` : "行情加载中…"}
           {data?.intelUpdatedAt && ` · 日历与资金数据更新于 ${fmtBj(data.intelUpdatedAt)}`}
+          {data?.intelUpdatedAt &&
+            Date.now() - Date.parse(data.intelUpdatedAt) > 12 * 3600_000 && (
+              <span className="font-semibold text-[var(--amber)]">
+                {" · 数据较旧（超过 12 小时）"}
+                {refreshing ? "，正在自动刷新…" : ""}
+              </span>
+            )}
           {" · 拖动大楼可旋转 · 点气泡/人物跟随 · 点桌子聚焦工位 · 点空白处解除"}
         </p>
+        {throttleNotice && (
+          <p className="mt-1 text-sm text-[var(--amber)]">{throttleNotice}</p>
+        )}
+        {intel?.partial_failed && intel.partial_failed.length > 0 && (
+          <p className="mt-1 text-sm text-[var(--amber)]">
+            上次刷新部分栏目失败（{intel.partial_failed.join("、")}），已保留旧数据。
+          </p>
+        )}
         {refresh.isError && (
           <p className="mt-1 text-sm text-[var(--down)]">刷新失败，页面仍显示上次数据，可再点一次刷新。</p>
         )}

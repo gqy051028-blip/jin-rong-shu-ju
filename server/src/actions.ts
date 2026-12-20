@@ -29,6 +29,25 @@ const ALL_SYMBOLS: string[] = [...new Set<string>([...CRYPTO, ...WATCHLIST, ...T
 const QUOTES_KEY = "quotes";
 const INTEL_KEY = "intel";
 
+// Refresh throttling: minimum interval between real fetches per half, so
+// repeated manual clicks don't burn search/inference quota. Concurrent
+// calls for the same half merge onto one in-flight run.
+const QUOTES_MIN_INTERVAL_MS = 60_000;
+const INTEL_MIN_INTERVAL_MS = 30 * 60_000;
+const inFlight: { quotes: Promise<unknown> | null; intel: Promise<unknown> | null } = {
+  quotes: null,
+  intel: null,
+};
+function runOnce<T>(half: "quotes" | "intel", run: () => Promise<T>): Promise<T> {
+  const existing = inFlight[half] as Promise<T> | null;
+  if (existing) return existing;
+  const p = run().finally(() => {
+    if (inFlight[half] === p) inFlight[half] = null;
+  });
+  inFlight[half] = p;
+  return p;
+}
+
 // ---- Intel schema (shared by inference extraction and the API response) ----
 
 const sourceFields = {
@@ -37,6 +56,7 @@ const sourceFields = {
 };
 
 export const intelSchema = z.object({
+  partial_failed: z.array(z.string()).default([]).describe("Search groups that failed in the last refresh; set by the server, extraction leaves empty"),
   etf: z
     .object({
       date: z.string().nullable().describe("Trading date the flow figure is for, YYYY-MM-DD"),
@@ -133,6 +153,26 @@ export const intelSchema = z.object({
 
 export type Intel = z.infer<typeof intelSchema>;
 
+// Source URLs come from search snippets via inference; only http(s) links
+// may be stored or served, anything else (javascript:, data:, …) is nulled.
+function safeUrl(url: string | null | undefined): string | null {
+  return url && /^https?:\/\//i.test(url) ? url : null;
+}
+function sanitizeIntelUrls<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(sanitizeIntelUrls) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] =
+        k === "source_url" && typeof v === "string"
+          ? safeUrl(v)
+          : sanitizeIntelUrls(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 const quoteSchema = z.object({
   symbol: z.string(),
   name: z.string(),
@@ -199,7 +239,7 @@ export const Actions = {
           currency: r.currency,
           marketStatus: r.marketStatus,
           asOf: r.asOf,
-          sourceUrl: r.sourceUrl,
+          sourceUrl: safeUrl(r.sourceUrl),
           sourceLabel: r.sourceLabel,
           history,
           updatedAt: r.updatedAt.toISOString(),
@@ -211,7 +251,7 @@ export const Actions = {
       if (intelRow) {
         try {
           const parsed = intelSchema.safeParse(JSON.parse(intelRow.payloadJson));
-          intel = parsed.success ? parsed.data : null;
+          intel = parsed.success ? sanitizeIntelUrls(parsed.data) : null;
         } catch {
           intel = null;
         }
@@ -229,25 +269,49 @@ export const Actions = {
 
   refreshDashboard: defineAction({
     description:
-      "Refreshes market data: scope=all refreshes quotes and intel (ETF flows, fear & greed, treasury holdings, earnings/economic/holiday calendar); scope=quotes or scope=intel refreshes only that half. Failed fetches keep stored data.",
+      "Refreshes market data: scope=all refreshes quotes and intel (ETF flows, fear & greed, treasury holdings, earnings/economic/holiday calendar); scope=quotes or scope=intel refreshes only that half. Throttled (quotes 60s, intel 30min) and concurrent calls merge; failed fetches keep stored data.",
     request: z.object({
       scope: z.enum(["all", "quotes", "intel"]).default("all"),
     }),
     response: z.object({
       quotesStatus: refreshStatusSchema,
       intelStatus: refreshStatusSchema,
+      throttled: z.object({ quotes: z.boolean(), intel: z.boolean() }),
     }),
     async handler(ctx, args) {
       let quotesStatus = await refreshStatus(ctx, QUOTES_KEY);
       let intelStatus = await refreshStatus(ctx, INTEL_KEY);
+      const throttled = { quotes: false, intel: false };
+      // Cooldown counts from the last attempt (success or failure), so a
+      // failing refresh can't be re-fired immediately either.
+      const inCooldown = (
+        status: { attemptedAt: string | null; running: boolean },
+        intervalMs: number,
+        half: "quotes" | "intel",
+      ) => {
+        if (inFlight[half]) return false; // merge onto the running call
+        if (status.running) return true;
+        const attempted = status.attemptedAt ? Date.parse(status.attemptedAt) : 0;
+        return attempted > 0 && Date.now() - attempted < intervalMs;
+      };
       if (args.scope === "all" || args.scope === "quotes") {
-        quotesStatus = await refreshQuotes(ctx).catch(() => refreshStatus(ctx, QUOTES_KEY));
+        if (inCooldown(quotesStatus, QUOTES_MIN_INTERVAL_MS, "quotes")) {
+          throttled.quotes = true;
+        } else {
+          quotesStatus = await runOnce("quotes", () => refreshQuotes(ctx))
+            .catch(() => refreshStatus(ctx, QUOTES_KEY));
+        }
       }
       if (args.scope === "all" || args.scope === "intel") {
-        intelStatus = await refreshIntel(ctx).catch(() => refreshStatus(ctx, INTEL_KEY));
+        if (inCooldown(intelStatus, INTEL_MIN_INTERVAL_MS, "intel")) {
+          throttled.intel = true;
+        } else {
+          intelStatus = await runOnce("intel", () => refreshIntel(ctx))
+            .catch(() => refreshStatus(ctx, INTEL_KEY));
+        }
       }
       ctx.invalidateQueries();
-      return { quotesStatus, intelStatus };
+      return { quotesStatus, intelStatus, throttled };
     },
   }),
 } satisfies ActionsModule;
@@ -347,8 +411,16 @@ function refreshQuotes(ctx: Ctx) {
         historyJson: history.length ? JSON.stringify(history) : null,
       };
     },
-    save: async (_symbol, data) => {
-      const row = { ...data, updatedAt: new Date() };
+    save: async (symbol, data) => {
+      let historyJson = data.historyJson;
+      if (!historyJson) {
+        const existing = await db
+          .select({ historyJson: schema.quotes.historyJson })
+          .from(schema.quotes)
+          .where(eq(schema.quotes.symbol, symbol));
+        historyJson = existing[0]?.historyJson ?? null;
+      }
+      const row = { ...data, historyJson, updatedAt: new Date() };
       await db
         .insert(schema.quotes)
         .values(row)
@@ -383,40 +455,40 @@ function refreshIntel(ctx: Ctx) {
     timeoutMs: 300_000,
     isEmpty: (d) =>
       d.etf == null && d.fear_greed == null && d.treasury.length === 0 &&
-      d.earnings.length === 0 && d.econ.length === 0 && d.holidays.length === 0,
+      d.earnings.length === 0 && d.econ.length === 0 && d.holidays.length === 0 &&
+      d.fed == null && d.risks.length === 0,
     fetch: async () => {
       const today = beijingToday();
       const monthYear = new Intl.DateTimeFormat("en-US", {
         timeZone: "Asia/Shanghai", month: "long", year: "numeric",
       }).format(new Date());
-      const blocks = await Promise.all([
-        searchBlock(ctx, "ETF资金流",
-          `US spot Bitcoin ETF daily net flow latest trading day and previous days this week IBIT FBTC inflow outflow ${today}`),
-        searchBlock(ctx, "恐惧贪婪指数",
-          `crypto fear and greed index today value ${today}`),
-        searchBlock(ctx, "财库公司持仓",
-          `Strategy MSTR Strive ASST Twenty One XXI Metaplanet MARA Bitcoin holdings total BTC latest purchase or sale disclosure ${monthYear}`),
-        searchBlock(ctx, "财报日期",
-          `AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR next earnings date upcoming`),
-        searchBlock(ctx, "经济数据日历",
-          `US economic calendar next two weeks PCE CPI GDP jobs report Federal Reserve FOMC release dates times Eastern ${today}`),
-        searchBlock(ctx, "美股休市日历",
-          `NYSE Nasdaq market holidays early close schedule next 60 days from ${today}`),
-        searchBlock(ctx, "美联储利率与FOMC",
-          `Federal Reserve federal funds target rate range current last rate change next FOMC meeting dates CME FedWatch probability next meeting ${today}`),
-        searchBlock(ctx, "美联储资产负债表",
-          `Federal Reserve balance sheet size QT quantitative tightening runoff status latest ${today}`),
-        searchBlock(ctx, "全球央行紧缩",
-          `Bank of Japan policy rate ECB deposit rate US 10 year treasury yield level global central bank tightening latest ${monthYear}`),
-        searchBlock(ctx, "美元日元",
-          `US dollar index DXY level USD JPY level Japan intervention carry trade unwind risk latest ${monthYear}`),
-        searchBlock(ctx, "霍尔木兹油价",
-          `Strait of Hormuz tanker attack Brent crude oil price latest ${monthYear}`),
-        searchBlock(ctx, "AI债务信用",
-          `Oracle free cash flow debt CDS CoreWeave CDS AI data center debt credit stress latest ${monthYear}`),
-        searchBlock(ctx, "美联储官员表态",
-          `Kevin Warsh Federal Reserve Chair officials recent statements interest rates inflation ${monthYear} upcoming Fed speeches schedule`),
-      ]);
+      const searches: { label: string; query: string }[] = [
+        { label: "ETF资金流", query: `US spot Bitcoin ETF daily net flow latest trading day and previous days this week IBIT FBTC inflow outflow ${today}` },
+        { label: "恐惧贪婪指数", query: `crypto fear and greed index today value ${today}` },
+        { label: "财库公司持仓", query: `Strategy MSTR Strive ASST Twenty One XXI Metaplanet MARA Bitcoin holdings total BTC latest purchase or sale disclosure ${monthYear}` },
+        { label: "财报日期", query: `AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR next earnings date upcoming` },
+        { label: "经济数据日历", query: `US economic calendar next two weeks PCE CPI GDP jobs report Federal Reserve FOMC release dates times Eastern ${today}` },
+        { label: "美股休市日历", query: `NYSE Nasdaq market holidays early close schedule next 60 days from ${today}` },
+        { label: "美联储利率与FOMC", query: `Federal Reserve federal funds target rate range current last rate change next FOMC meeting dates CME FedWatch probability next meeting ${today}` },
+        { label: "美联储资产负债表", query: `Federal Reserve balance sheet size QT quantitative tightening runoff status latest ${today}` },
+        { label: "全球央行紧缩", query: `Bank of Japan policy rate ECB deposit rate US 10 year treasury yield level global central bank tightening latest ${monthYear}` },
+        { label: "美元日元", query: `US dollar index DXY level USD JPY level Japan intervention carry trade unwind risk latest ${monthYear}` },
+        { label: "霍尔木兹油价", query: `Strait of Hormuz tanker attack Brent crude oil price latest ${monthYear}` },
+        { label: "AI债务信用", query: `Oracle free cash flow debt CDS CoreWeave CDS AI data center debt credit stress latest ${monthYear}` },
+        { label: "美联储官员表态", query: `Kevin Warsh Federal Reserve Chair officials recent statements interest rates inflation ${monthYear} upcoming Fed speeches schedule` },
+      ];
+      // One failed search group degrades only its own section (kept from the
+      // previous snapshot by the per-section merge); the rest still extract.
+      const settled = await Promise.allSettled(
+        searches.map((x) => searchBlock(ctx, x.label, x.query)),
+      );
+      const failedLabels: string[] = [];
+      const blocks = settled.map((r, idx) => {
+        if (r.status === "fulfilled") return r.value;
+        const label = searches[idx]?.label ?? "未知栏目";
+        failedLabels.push(label);
+        return `## ${label}\n（本组搜索失败，无数据，该栏目留空）`;
+      });
       const prompt = [
         `Today is ${today} (Asia/Shanghai). Extract structured financial-calendar facts from the search results below.`,
         `Rules: only include facts explicitly stated in the snippets; use null / empty arrays when not stated; never guess a date, number, or holding.`,
@@ -430,14 +502,60 @@ function refreshIntel(ctx: Ctx) {
         `fed: current target range, last change, next FOMC dates, market-implied expectations (label source and as-of date in the sentence; fill expectations[] with each stated outcome probability and keep expectations_cn as the sourced sentence; if no probability figure is stated, leave both empty/null), balance sheet/QT-QE status, and up to 4 recent statements by Fed officials (Chair Kevin Warsh first; Warsh has been Fed Chair since 2026-05-22, succeeding Jerome Powell — never refer to Powell as the current chair) from the last 14 days.`,
         `econ: also include upcoming Fed speeches/events by major officials within the next 21 days when a date and Eastern time are stated, named like 美联储主席沃什讲话.`,
         `risks: exactly one entry per id when snippets state relevant facts: tightening (BOJ/ECB/Fed policy rates, market-implied probability of a hike at the next Fed meeting, US 10Y yield level), dollar_yen (DXY level/streak, USD/JPY level, intervention and carry-unwind tail risk), oil (Hormuz tanker attacks, Brent price, oil-inflation-hike chain), ai_debt (Oracle/CoreWeave FCF, debt, CDS levels, AI capex financing cost). fact_cn contains only confirmed facts with figures/dates; impact_cn explains relevance to BTC/ETH and ANT/NVDA/MU watchlist and prefixes inference with 推测：; next_cn gives the next validation point/date. Omit an id only if snippets state nothing about it.`,
+        failedLabels.length
+          ? `These search groups failed and have no data: ${failedLabels.join(", ")}. Leave the corresponding sections null/empty; do not fill them from other groups.`
+          : ``,
         `Write Chinese text fields in Simplified Chinese. Do not include any investment advice, price predictions, or buy/sell recommendations anywhere.`,
         ``,
         blocks.join("\n\n"),
       ].join("\n");
-      return ctx.inference.complete(prompt, { schema: intelSchema, timeout_secs: 240 });
+      const extracted = await ctx.inference.complete(prompt, { schema: intelSchema, timeout_secs: 240 });
+      return { ...extracted, partial_failed: failedLabels };
     },
     save: async (data) => {
-      const row = { id: 1, payloadJson: JSON.stringify(data), updatedAt: new Date() };
+      // Merge per section: a section the extraction came back empty on keeps
+      // the previously stored value instead of wiping good data.
+      const prevRows = await db.select().from(schema.intel).where(eq(schema.intel.id, 1));
+      let prev: Intel | null = null;
+      if (prevRows[0]) {
+        try {
+          const parsed = intelSchema.safeParse(JSON.parse(prevRows[0].payloadJson));
+          prev = parsed.success ? parsed.data : null;
+        } catch {
+          prev = null;
+        }
+      }
+      const fedEmpty = (f: Intel["fed"]) =>
+        f == null ||
+        (f.target_range == null && f.last_change_cn == null && f.next_fomc_cn == null &&
+          f.expectations.length === 0 && f.expectations_cn == null &&
+          f.balance_sheet_cn == null && f.officials.length === 0);
+      const merged: Intel = prev
+        ? {
+            partial_failed: data.partial_failed,
+            etf: data.etf ?? prev.etf,
+            fear_greed:
+              data.fear_greed?.value != null ? data.fear_greed : prev.fear_greed,
+            // Treasury merges per company: a company missing from this
+            // extraction keeps its last disclosed holdings.
+            treasury: [
+              ...data.treasury,
+              ...prev.treasury.filter(
+                (p) => !data.treasury.some((t) => t.symbol === p.symbol),
+              ),
+            ],
+            earnings: data.earnings.length ? data.earnings : prev.earnings,
+            econ: data.econ.length ? data.econ : prev.econ,
+            fed: fedEmpty(data.fed) ? prev.fed : data.fed,
+            risks: data.risks.length ? data.risks : prev.risks,
+            holidays: data.holidays.length ? data.holidays : prev.holidays,
+          }
+        : data;
+      const row = {
+        id: 1,
+        payloadJson: JSON.stringify(sanitizeIntelUrls(merged)),
+        updatedAt: new Date(),
+      };
       await db
         .insert(schema.intel)
         .values(row)
