@@ -22,6 +22,8 @@
   --text-5xl--line-height: 52px;
 }
 
+/* Night (dark) is the default; [data-theme="light"] is daytime.
+   App sets data-theme from the 白天/晚上/自动 toggle. */
 :root {
   color-scheme: dark;
   --bg: #050b1a;
@@ -36,11 +38,42 @@
   --down: #ff5a5f;
   --amber: #f0b90b;
   --radius: 14px;
+  --nav-bg: rgba(5, 11, 26, 0.92);
+  --rail-bg: rgba(255, 255, 255, 0.1);
+  --rail-border: rgba(255, 255, 255, 0.25);
+  --rail-text: rgba(255, 255, 255, 0.9);
+  --rail-chip: rgba(255, 255, 255, 0.1);
+  --sky: radial-gradient(120% 90% at 50% 0%, #0b1f42 0%, #050b1a 70%);
+  --panel-border: #2b4d85;
+  --soft-text: #cfe2ff;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-2);
   --space-muted: var(--dim);
   --space-border: var(--border);
   --space-accent: var(--accent);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #e9f0f8;
+  --surface: #ffffff;
+  --surface-2: #dde8f5;
+  --text: #12233f;
+  --dim: #4d6488;
+  --border: #c0d1e8;
+  --accent: #f07d1a;
+  --on-accent: #1a0e00;
+  --up: #0c8a4b;
+  --down: #d92d20;
+  --amber: #a87402;
+  --nav-bg: rgba(233, 240, 248, 0.92);
+  --rail-bg: rgba(255, 255, 255, 0.55);
+  --rail-border: rgba(18, 35, 63, 0.2);
+  --rail-text: #22385c;
+  --rail-chip: rgba(18, 35, 63, 0.08);
+  --sky: radial-gradient(120% 90% at 50% 0%, #a8cdf2 0%, #e6f1fc 70%);
+  --panel-border: #a9c0de;
+  --soft-text: #2c4a78;
 }
 
 

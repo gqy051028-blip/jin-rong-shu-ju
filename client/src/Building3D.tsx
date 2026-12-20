@@ -42,6 +42,7 @@ export interface ScreenData {
 }
 
 interface Props {
+  day: boolean;
   crew: Crew3DInput[];
   screen: ScreenData;
   floor: "all" | "4F" | "3F" | "2F" | "1F";
@@ -66,6 +67,14 @@ const WALK: Record<string, { x: [number, number]; z: [number, number]; speed: nu
   马斯克: { x: [0.1, 2.5], z: [0.45, 1.4], speed: 0.7 },
   孙宇晨: { x: [2.2, 4.9], z: [-0.35, 0.3], speed: 0.55 },
 };
+
+// Roof sign follows the viewer's local time of day.
+function shiftLabel(now = new Date()): string {
+  const h = now.getHours();
+  if (h >= 5 && h < 9) return "晨间盯盘中";
+  if (h >= 9 && h < 18) return "白班盯盘中";
+  return "夜班盯盘中";
+}
 
 function canvasTexture(w: number, h: number, draw: (g: CanvasRenderingContext2D) => void): THREE.CanvasTexture {
   const c = document.createElement("canvas");
@@ -719,13 +728,13 @@ interface CharState {
   lastZ?: number;
 }
 
-export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus }: Props) {
+export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolStatus }: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const bubbleRefs = useRef(new Map<string, HTMLButtonElement>());
   const stateRef = useRef({ floor, zoom, onSelect, crew, onPatrolStatus });
   stateRef.current = { floor, zoom, onSelect, crew, onPatrolStatus };
   // Rebuild the scene when the underlying data snapshot changes.
-  const dataKey = `${screen.btcPrice}|${screen.tiles.map((t) => t.pctText).join(",")}|${screen.fedRate}|${screen.vaultLine}`;
+  const dataKey = `${day ? "day" : "night"}|${screen.btcPrice}|${screen.tiles.map((t) => t.pctText).join(",")}|${screen.fedRate}|${screen.vaultLine}`;
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -745,12 +754,12 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.fog = new THREE.Fog(0x050b1a, 34, 78);
+    scene.fog = new THREE.Fog(day ? 0xdcecf8 : 0x050b1a, 34, 78);
     const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 160);
 
     // lights
-    scene.add(new THREE.HemisphereLight(0x8fb4ff, 0x0a1428, 1.05));
-    const moon = new THREE.DirectionalLight(0xcfe2ff, 1.5);
+    scene.add(new THREE.HemisphereLight(day ? 0xeaf4ff : 0x8fb4ff, day ? 0x9db8d6 : 0x0a1428, day ? 1.55 : 1.05));
+    const moon = new THREE.DirectionalLight(day ? 0xfff2d8 : 0xcfe2ff, day ? 2.1 : 1.5);
     moon.position.set(10, 18, 12);
     moon.castShadow = true;
     moon.shadow.mapSize.set(2048, 2048);
@@ -762,7 +771,7 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
     moon.shadow.bias = -0.0002;
     moon.shadow.normalBias = 0.04;
     scene.add(moon);
-    const fill = new THREE.DirectionalLight(0x4f8ff7, 0.35);
+    const fill = new THREE.DirectionalLight(0x4f8ff7, day ? 0.55 : 0.35);
     fill.position.set(-12, 8, 14);
     scene.add(fill);
     [1.9, 4.8, 7.7, 10.55].forEach((y) => {
@@ -774,13 +783,13 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
     // environment: ground, stars, moon, distant towers
     const ground = new THREE.Mesh(
       new THREE.CircleGeometry(46, 40),
-      new THREE.MeshStandardMaterial({ color: 0x07142c, roughness: 1 }),
+      new THREE.MeshStandardMaterial({ color: day ? 0xb9cfe4 : 0x07142c, roughness: 1 }),
     );
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = -0.32;
     ground.receiveShadow = true;
     scene.add(ground);
-    const plaza = box(15.5, 0.3, 10.4, 0x0a1e40, { rough: 0.95 });
+    const plaza = box(15.5, 0.3, 10.4, day ? 0x8fb0d4 : 0x0a1e40, { rough: 0.95 });
     place(plaza, 0, -0.16, 1.0);
     scene.add(plaza);
 
@@ -941,23 +950,23 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
       g.fillStyle = grad;
       g.fillRect(0, 0, 64, 64);
     });
-    scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({
+    if (!day) scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({
       size: 0.55, map: starTex, transparent: true, depthWrite: false, color: 0xcfe2ff,
     })));
     const moonBall = new THREE.Mesh(
       new THREE.SphereGeometry(1.5, 20, 16),
-      new THREE.MeshBasicMaterial({ color: 0xf4ecd2 }),
+      new THREE.MeshBasicMaterial({ color: day ? 0xffd76a : 0xf4ecd2 }),
     );
     moonBall.position.set(19, 15.5, -30);
     scene.add(moonBall);
 
     const towerTex = canvasTexture(128, 256, (g) => {
-      g.fillStyle = "#071228";
+      g.fillStyle = day ? "#9db9d9" : "#071228";
       g.fillRect(0, 0, 128, 256);
       for (let r = 0; r < 14; r++) {
         for (let c = 0; c < 5; c++) {
           if (Math.random() > 0.45) {
-            g.fillStyle = Math.random() > 0.3 ? "rgba(240,185,11,0.9)" : "rgba(147,197,253,0.9)";
+            g.fillStyle = day ? "rgba(230,242,255,0.85)" : Math.random() > 0.3 ? "rgba(240,185,11,0.9)" : "rgba(147,197,253,0.9)";
             g.fillRect(12 + c * 24, 14 + r * 17, 12, 9);
           }
         }
@@ -977,8 +986,8 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
     // ---------- building shell ----------
     const building = new THREE.Group();
     scene.add(building);
-    const WALL = 0x16335f;
-    const SLAB = 0x16305c;
+    const WALL = day ? 0xd7e5f4 : 0x16335f;
+    const SLAB = day ? 0xb9cfe8 : 0x16305c;
     const glassMat = new THREE.MeshPhysicalMaterial({
       color: 0x5aa0ff, transparent: true, opacity: 0.09, roughness: 0.15, metalness: 0,
       depthWrite: false, side: THREE.DoubleSide,
@@ -988,15 +997,15 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
       const base = FLOOR_BASE[f];
       // floor slab + orange edge light
       building.add(place(box(15.9, 0.28, 4.9, SLAB), 0, base - 0.14, -0.22));
-      building.add(place(box(15.5, 0.04, 5.0, 0x1d4076, { rough: 0.9 }), 0, base + 0.02, -0.1));
+      building.add(place(box(15.5, 0.04, 5.0, day ? 0xe8f0fa : 0x1d4076, { rough: 0.9 }), 0, base + 0.02, -0.1));
       const strip = box(15.9, 0.07, 0.07, 0xff8a2a, { emissive: 0xff8a2a, emissiveIntensity: 1.8 });
       strip.castShadow = false;
       building.add(place(strip, 0, base - 0.05, 1.93));
       // back wall
       building.add(place(box(15.6, 3.05, 0.18, WALL), 0, base + 1.52, -2.25));
       // left wall (full) + right wall (back half, cutaway)
-      building.add(place(box(0.18, 3.05, 5.0, 0x0d2148), -7.75, base + 1.52, -0.15));
-      building.add(place(box(0.18, 3.05, 2.6, 0x0d2148), 7.75, base + 1.52, -1.05));
+      building.add(place(box(0.18, 3.05, 5.0, day ? 0xc9daf0 : 0x0d2148), -7.75, base + 1.52, -0.15));
+      building.add(place(box(0.18, 3.05, 2.6, day ? 0xc9daf0 : 0x0d2148), 7.75, base + 1.52, -1.05));
       // glass front + mullions
       const glass = new THREE.Mesh(new THREE.PlaneGeometry(15.5, 2.95), glassMat);
       glass.position.set(0, base + 1.52, 2.1);
@@ -1015,13 +1024,26 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
     const roofStrip = box(15.9, 0.07, 0.07, 0xff8a2a, { emissive: 0xff8a2a, emissiveIntensity: 1.8 });
     roofStrip.castShadow = false;
     building.add(place(roofStrip, 0, 13.16, 2.35));
-    const signTex = canvasTexture(1024, 128, (g) => {
+    let signShift = shiftLabel();
+    const drawSign = (g: CanvasRenderingContext2D) => {
       g.clearRect(0, 0, 1024, 128);
-      g.fillStyle = "#ffffff";
+      g.fillStyle = day ? "#12233f" : "#ffffff";
       fitLine(g, "金融指挥大楼", 10, 88, 530, { size: 76, weight: 800 });
-      g.fillStyle = "#93a7c9";
-      fitLine(g, "夜班盯盘中", 560, 84, 454, { size: 44, weight: 500 });
-    });
+      g.fillStyle = day ? "#4d6488" : "#93a7c9";
+      fitLine(g, signShift, 560, 84, 454, { size: 44, weight: 500 });
+    };
+    const signTex = canvasTexture(1024, 128, drawSign);
+    // Keep the sign in step with the viewer's clock (check every 30s).
+    const signTimer = window.setInterval(() => {
+      const next = shiftLabel();
+      if (next === signShift) return;
+      signShift = next;
+      const g = (signTex.image as HTMLCanvasElement).getContext("2d");
+      if (g) {
+        drawSign(g);
+        signTex.needsUpdate = true;
+      }
+    }, 30_000);
     const sign = screenPlane(5.6, 0.7, signTex);
     (sign.material as THREE.MeshBasicMaterial).transparent = true;
     place(sign, -3.2, 13.62, 2.25);
@@ -1972,6 +1994,7 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
 
     return () => {
       stateRef.current.onPatrolStatus?.(null);
+      window.clearInterval(signTimer);
       cancelAnimationFrame(raf);
       ro.disconnect();
       elDom.removeEventListener("pointerdown", onPointerDown);
@@ -2014,28 +2037,30 @@ export function Building3D({ crew, screen, floor, zoom, onSelect, onPatrolStatus
             c.expanded ? "max-w-[46%] rounded-xl px-2.5 py-1.5" : "rounded-full px-1.5 py-px"
           } ${c.dimmed && !c.selected ? "opacity-55" : ""}`}
           style={{
-            background: c.expanded ? "rgba(6,14,32,0.94)" : "rgba(6,14,32,0.58)",
-            border: `1.5px solid ${c.selected ? "#ff8a2a" : "rgba(61,109,179,0.85)"}`,
+            background: day
+              ? c.expanded ? "rgba(255,255,255,0.96)" : "rgba(255,255,255,0.78)"
+              : c.expanded ? "rgba(6,14,32,0.94)" : "rgba(6,14,32,0.58)",
+            border: `1.5px solid ${c.selected ? "#ff8a2a" : day ? "rgba(44,74,120,0.55)" : "rgba(61,109,179,0.85)"}`,
           }}
         >
-          <span className={`flex items-center gap-1.5 font-bold leading-tight text-white ${c.expanded ? "text-[13px]" : "whitespace-nowrap text-[9px]"}`}>
+          <span className={`flex items-center gap-1.5 font-bold leading-tight ${day ? "text-[#12233f]" : "text-white"} ${c.expanded ? "text-[13px]" : "whitespace-nowrap text-[9px]"}`}>
             <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: c.color }} />
             {c.name}
-            {!c.expanded && floor !== "all" && <span className="num font-medium text-[#7f97bd]">{c.next.replace("下一班 明天 ", "·明").replace("下一班 今天 ", "·今").replace("老板办公室 · 今日总览", "·老板层")}</span>}
+            {!c.expanded && floor !== "all" && <span className={`num font-medium ${day ? "text-[#4d6488]" : "text-[#7f97bd]"}`}>{c.next.replace("下一班 明天 ", "·明").replace("下一班 今天 ", "·今").replace("老板办公室 · 今日总览", "·老板层")}</span>}
           </span>
           {c.expanded && (
-            <span className="mt-0.5 block text-[11px] leading-snug text-[#b9cbe8]">
+            <span className={`mt-0.5 block text-[11px] leading-snug ${day ? "text-[#2c4a78]" : "text-[#b9cbe8]"}`}>
               {c.doing}
-              <span className="num block text-[#7f97bd]">{c.next}</span>
+              <span className={`num block ${day ? "text-[#4d6488]" : "text-[#7f97bd]"}`}>{c.next}</span>
             </span>
           )}
           {c.expanded && (
             <span
               className="absolute -bottom-[7px] left-1/2 h-3 w-3 -translate-x-1/2 rotate-45"
               style={{
-                background: "rgba(6,14,32,0.92)",
-                borderRight: `1.5px solid ${c.selected ? "#ff8a2a" : "rgba(61,109,179,0.85)"}`,
-                borderBottom: `1.5px solid ${c.selected ? "#ff8a2a" : "rgba(61,109,179,0.85)"}`,
+                background: day ? "rgba(255,255,255,0.96)" : "rgba(6,14,32,0.92)",
+                borderRight: `1.5px solid ${c.selected ? "#ff8a2a" : day ? "rgba(44,74,120,0.55)" : "rgba(61,109,179,0.85)"}`,
+                borderBottom: `1.5px solid ${c.selected ? "#ff8a2a" : day ? "rgba(44,74,120,0.55)" : "rgba(61,109,179,0.85)"}`,
               }}
             />
           )}

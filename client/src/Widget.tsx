@@ -1,9 +1,18 @@
+import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
 import { widgetId } from "./spaceTarget";
 import { Glance, WidgetFrame } from "./widget-kit";
 
 export function Widget() {
+  // Follow the space's 白天/晚上/自动 choice (auto = local time 06-18 day).
+  useEffect(() => {
+    let mode = "auto";
+    try { mode = window.localStorage.getItem("jin-rong-theme") ?? "auto"; } catch { /* ignore */ }
+    const h = new Date().getHours();
+    const day = mode === "day" || (mode === "auto" && h >= 6 && h < 18);
+    document.documentElement.dataset.theme = day ? "light" : "dark";
+  }, []);
   const dashboard = useQuery({
     queryKey: ["dashboard"],
     queryFn: () => api.getDashboard({}),

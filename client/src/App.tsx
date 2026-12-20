@@ -874,8 +874,8 @@ function RiskRadar({ intel, refreshing }: { intel: Intel | null; refreshing: boo
                 {r.level}风险
               </span>
             </div>
-            <p className="mt-2 text-sm leading-relaxed"><span className="font-medium text-[#cfe2ff]">事实：</span>{r.fact_cn}</p>
-            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]"><span className="font-medium text-[#cfe2ff]">为什么重要：</span>{r.impact_cn}</p>
+            <p className="mt-2 text-sm leading-relaxed"><span className="font-medium text-[var(--soft-text)]">事实：</span>{r.fact_cn}</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]"><span className="font-medium text-[var(--soft-text)]">为什么重要：</span>{r.impact_cn}</p>
             <p className="mt-1.5 text-sm leading-relaxed"><span className="font-medium text-[#ff8a2a]">下一验证点：</span>{r.next_cn}</p>
             <div className="mt-2"><SourceLink title={r.source_title} url={r.source_url} /></div>
           </section>
@@ -919,6 +919,27 @@ export function App() {
   const [followName, setFollowName] = useState<string | null>(null);
   const [deskName, setDeskName] = useState<string | null>(null);
   const [patrolStatus, setPatrolStatus] = useState<string | null>(null);
+  // 白天 / 晚上 / 自动 theme; 自动 follows the viewer's local time (06-18 = day).
+  const [themeMode, setThemeMode] = useState<"day" | "night" | "auto">(() => {
+    try {
+      const saved = window.localStorage.getItem("jin-rong-theme");
+      return saved === "day" || saved === "night" ? saved : "auto";
+    } catch { return "auto"; }
+  });
+  const [clockTick, setClockTick] = useState(0);
+  useEffect(() => {
+    const t = window.setInterval(() => setClockTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(t);
+  }, []);
+  const isDay = themeMode === "day" || (themeMode === "auto" && (() => {
+    const h = new Date().getHours();
+    return h >= 6 && h < 18;
+  })());
+  void clockTick;
+  useEffect(() => {
+    document.documentElement.dataset.theme = isDay ? "light" : "dark";
+    try { window.localStorage.setItem("jin-rong-theme", themeMode); } catch { /* private mode */ }
+  }, [isDay, themeMode]);
 
   const quotes = data?.quotes ?? [];
   const bySymbol = useMemo(() => new Map(quotes.map((q) => [q.symbol, q])), [quotes]);
@@ -939,7 +960,7 @@ export function App() {
     `shrink-0 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[13px] font-medium border ${
       active
         ? "bg-[#ff8a2a] text-[#1a0e00] border-[#ff8a2a]"
-        : "bg-[rgba(13,26,51,0.85)] text-[#cfe2ff] border-[#2b4d85]"
+        : "bg-[var(--surface)] text-[var(--soft-text)] border-[var(--panel-border)]"
     }`;
 
   const crew3d: Crew3DInput[] = CREW.map((c) => {
@@ -1066,7 +1087,7 @@ export function App() {
     <main className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
       <div className="mx-auto max-w-5xl px-3 pb-10 sm:px-5">
         {/* nav */}
-        <nav className="sticky top-0 z-30 -mx-3 flex items-center gap-0.5 bg-[rgba(5,11,26,0.92)] px-3 py-2.5 backdrop-blur sm:-mx-5 sm:px-5">
+        <nav className="sticky top-0 z-30 -mx-3 flex items-center gap-0.5 bg-[var(--nav-bg)] px-3 py-2.5 backdrop-blur sm:-mx-5 sm:px-5">
           {([["大楼", "building"], ["盯盘", "watch"], ["美股", "stocks"], ["美联储", "fed"], ["风险", "risk"], ["日历", "calendar"], ["任务", "tasks"]] as const).map(
             ([label, id]) => (
               <button key={id} onClick={() => scrollTo(id)} className={toolBtn(false)}>{label}</button>
@@ -1093,7 +1114,7 @@ export function App() {
         <section id="building" className="scroll-mt-16 pt-2">
           {/* control rail sits OUTSIDE the building canvas, in the left margin */}
           <div className="flex items-center gap-2">
-          <div className="flex shrink-0 flex-col items-center gap-1 rounded-2xl border border-white/25 bg-white/10 px-1 py-1.5 shadow-[0_8px_32px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md">
+          <div className="flex shrink-0 flex-col items-center gap-1 rounded-2xl border border-[var(--rail-border)] bg-[var(--rail-bg)] px-1 py-1.5 shadow-[0_8px_32px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md">
             {([["整栋", "all"], ["4F", "4F"], ["3F", "3F"], ["2F", "2F"], ["1F", "1F"]] as const).map(([label, f]) => (
               <button
                 key={f}
@@ -1101,7 +1122,7 @@ export function App() {
                 className={`min-h-0 w-10 rounded-xl px-0 py-1 text-[11px] font-semibold leading-tight transition ${
                   floor === f
                     ? "bg-[#ff8a2a]/90 text-[#1a0e00] shadow-[inset_0_1px_0_rgba(255,255,255,0.5)]"
-                    : "bg-white/10 text-white/90 hover:bg-white/20"
+                    : "bg-[var(--rail-chip)] text-[var(--rail-text)] hover:opacity-80"
                 }`}
                 onClick={() => {
                   if (f === "all") { setSelected(null); setFollowName(null); setDeskName(null); }
@@ -1109,8 +1130,8 @@ export function App() {
                 }}
               >{label}</button>
             ))}
-            <span className="my-0.5 h-px w-7 bg-white/25" />
-            <span className="text-[11px] font-semibold text-white/85">＋</span>
+            <span className="my-0.5 h-px w-7 bg-[var(--rail-border)]" />
+            <span className="text-[11px] font-semibold text-[var(--rail-text)]">＋</span>
             <input
               aria-label="缩放"
               type="range"
@@ -1119,13 +1140,28 @@ export function App() {
               step={2}
               value={Math.round(zoom * 100)}
               onChange={(e) => setZoom(Number(e.target.value) / 100)}
-              className="h-24 w-5 cursor-pointer accent-[#ff8a2a] [writing-mode:vertical-lr] [direction:rtl]"
+              className="h-16 w-5 cursor-pointer accent-[#ff8a2a] [writing-mode:vertical-lr] [direction:rtl]"
             />
-            <span className="text-[11px] font-semibold text-white/85">－</span>
-            <span className="num text-[10px] font-medium text-white/85">{Math.round(zoom * 100)}%</span>
+            <span className="text-[11px] font-semibold text-[var(--rail-text)]">－</span>
+            <span className="num text-[10px] font-medium text-[var(--rail-text)]">{Math.round(zoom * 100)}%</span>
+            <span className="my-0.5 h-px w-7 bg-[var(--rail-border)]" />
+            {([["白天", "day"], ["晚上", "night"], ["自动", "auto"]] as const).map(([label, m]) => (
+              <button
+                key={m}
+                aria-label={`主题${label}`}
+                aria-pressed={themeMode === m}
+                className={`min-h-0 w-10 rounded-xl px-0 py-1 text-[11px] font-semibold leading-tight transition ${
+                  themeMode === m
+                    ? "bg-[#ff8a2a]/90 text-[#1a0e00] shadow-[inset_0_1px_0_rgba(255,255,255,0.5)]"
+                    : "bg-[var(--rail-chip)] text-[var(--rail-text)] hover:opacity-80"
+                }`}
+                onClick={() => setThemeMode(m)}
+              >{label}</button>
+            ))}
           </div>
-          <div className="relative aspect-square min-w-0 flex-1 overflow-hidden rounded-2xl border border-[#22365e] bg-[radial-gradient(120%_90%_at_50%_0%,#0b1f42_0%,#050b1a_70%)] shadow-[0_18px_50px_rgba(0,0,0,0.55)] sm:aspect-[800/620]">
+          <div className="relative aspect-square min-w-0 flex-1 overflow-hidden rounded-2xl border border-[var(--panel-border)] bg-[var(--sky)] shadow-[0_18px_50px_rgba(0,0,0,0.55)] sm:aspect-[800/620]">
             <Building3D
+              day={isDay}
               crew={crew3d}
               screen={screenData}
               floor={floor}
@@ -1145,7 +1181,7 @@ export function App() {
           </div>
 
           {/* selection / floor detail panel */}
-          <div className="mt-3 rounded-[var(--radius)] border border-[#2b4d85] bg-[var(--surface)] p-4">
+          <div className="mt-3 rounded-[var(--radius)] border border-[var(--panel-border)] bg-[var(--surface)] p-4">
             {selected ? (() => {
               const task = TASKS[selected.taskIndex];
               const detail = detailFor(selected);
@@ -1164,7 +1200,7 @@ export function App() {
                     </span>
                   )}
                   <button aria-label="关闭详情" onClick={() => { setSelected(null); setFollowName(null); setDeskName(null); }}
-                    className="ml-auto rounded-lg border border-[#2b4d85] px-2 py-0.5 text-sm text-[#cfe2ff]">
+                    className="ml-auto rounded-lg border border-[var(--panel-border)] px-2 py-0.5 text-sm text-[var(--soft-text)]">
                     关闭 ✕
                   </button>
                 </div>
@@ -1174,7 +1210,7 @@ export function App() {
                 {detail.lines.length > 0 && (
                   <ul className="mt-2 space-y-1">
                     {detail.lines.map((line) => (
-                      <li key={line} className="num text-sm text-[#cfe2ff]">· {line}</li>
+                      <li key={line} className="num text-sm text-[var(--soft-text)]">· {line}</li>
                     ))}
                   </ul>
                 )}
