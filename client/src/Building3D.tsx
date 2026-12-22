@@ -74,9 +74,12 @@ const WALK: Record<string, { x: [number, number]; z: [number, number]; speed: nu
   孙宇晨: { x: [2.2, 4.9], z: [-0.35, 0.3], speed: 0.55 },
 };
 
-// Roof sign follows the viewer's local time of day.
+// Roof sign follows Beijing time, like every other clock in the space
+// (task schedule, calendar), so it never disagrees with them.
 function shiftLabel(now = new Date()): string {
-  const h = now.getHours();
+  const h = Number(
+    new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", hour: "2-digit", hourCycle: "h23" }).format(now),
+  );
   if (h >= 5 && h < 9) return "晨间盯盘中";
   if (h >= 9 && h < 18) return "白班盯盘中";
   return "夜班盯盘中";
