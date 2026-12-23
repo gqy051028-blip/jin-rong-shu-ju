@@ -339,6 +339,15 @@ function marketDays(holidays: Intel["holidays"], count = 10): MarketDay[] {
   return days;
 }
 
+// Verified near-term NYSE closures (ET dates) mirroring CURATED_CAL, so the
+// strip never calls a known holiday an open day when an intel snapshot
+// only carries part of the holiday list (2026-12-23: Jan 1 showed 开盘).
+const CURATED_MARKET_HOLIDAYS: Intel["holidays"] = [
+  { date: "2026-12-24", type: "early_close", name_cn: "圣诞前夕", close_time_et: "13:00", source_title: null, source_url: null },
+  { date: "2026-12-25", type: "closed", name_cn: "圣诞节", close_time_et: null, source_title: null, source_url: null },
+  { date: "2027-01-01", type: "closed", name_cn: "元旦", close_time_et: null, source_title: null, source_url: null },
+];
+
 function MarketStrip({ intel }: { intel: Intel | null }) {
   // Recompute against the clock every minute so 未开盘/盘中/已收盘 and the
   // date strip stay right while the page sits open across a session boundary.
@@ -349,7 +358,11 @@ function MarketStrip({ intel }: { intel: Intel | null }) {
   }, []);
   const minute = Math.floor(nowMs / 60_000);
   const days = useMemo(
-    () => marketDays(intel?.holidays ?? []),
+    () => {
+      const byDate = new Map(CURATED_MARKET_HOLIDAYS.map((h) => [h.date, h]));
+      for (const h of intel?.holidays ?? []) byDate.set(h.date, h);
+      return marketDays([...byDate.values()]);
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [intel, minute],
   );
@@ -656,6 +669,11 @@ function CalendarTimeline({ intel, refreshing }: { intel: Intel | null; refreshi
             <p key={key} className="text-xs font-medium text-[var(--amber)]">{label}{stale}</p>
           ) : null;
         },
+      )}
+      {intel && intel.earnings.length > 0 && intel.earnings.length <= 5 && (
+        <p className="text-xs font-medium text-[var(--amber)]">
+          财报覆盖不全 · 目前只有 {intel.earnings.length} 家，下次刷新补全
+        </p>
       )}
       {groups.map((grp) => (
         <div key={grp.label}>

@@ -429,6 +429,41 @@ async function fetchBinanceQuote(symbol: "BTC" | "ETH") {
   return null;
 }
 
+// Tool results arrive as untyped JSON; narrow them with zod instead of
+// trusting the shape, so a malformed payload fails the item (keeping the
+// stored row) rather than crashing or writing garbage.
+const financeTickerContent = z.object({
+  instrument: z.object({
+    name: z.string().nullable().optional(),
+    price: z.number().nullable().optional(),
+    change: z.number().nullable().optional(),
+    change_percent: z.number().nullable().optional(),
+    high: z.number().nullable().optional(),
+    low: z.number().nullable().optional(),
+    currency: z.string().nullable().optional(),
+    market_status: z.string().nullable().optional(),
+    as_of: z.string().nullable().optional(),
+    url: z.string().nullable().optional(),
+    history: z.object({
+      points: z.array(z.object({
+        date: z.string().nullable().optional(),
+        close: z.number().nullable().optional(),
+      })).optional(),
+    }).nullable().optional(),
+  }).nullable().optional(),
+  sources: z.array(z.object({
+    url: z.string().nullable().optional(),
+  })).optional(),
+});
+const webSearchContent = z.object({
+  results: z.array(z.object({
+    title: z.string().nullable().optional(),
+    url: z.string().nullable().optional(),
+    source: z.string().nullable().optional(),
+    snippet: z.string().nullable().optional(),
+  })).optional(),
+});
+
 function refreshQuotes(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
   return refreshEach(ctx, QUOTES_KEY, {
@@ -441,7 +476,8 @@ function refreshQuotes(ctx: Ctx) {
         if (binance) return binance;
       }
       const result = await ctx.tool.finance_ticker(symbol, { interval: "1d" });
-      const instrument = result.content.instrument;
+      const parsed = financeTickerContent.safeParse(result.content);
+      const instrument = parsed.success ? parsed.data.instrument : null;
       if (!instrument || instrument.price == null) {
         throw new Error(`未取到 ${symbol} 的行情`);
       }
@@ -451,7 +487,7 @@ function refreshQuotes(ctx: Ctx) {
         .map((p) => ({ date: p.date, close: p.close }));
       return {
         symbol,
-        name: instrument.name,
+        name: instrument.name ?? symbol,
         price: instrument.price,
         change: instrument.change ?? null,
         changePercent: instrument.change_percent ?? null,
@@ -460,7 +496,7 @@ function refreshQuotes(ctx: Ctx) {
         currency: instrument.currency ?? null,
         marketStatus: instrument.market_status ?? null,
         asOf: instrument.as_of ?? null,
-        sourceUrl: instrument.url ?? result.content.sources[0]?.url ?? null,
+        sourceUrl: instrument.url ?? (parsed.success ? parsed.data.sources?.[0]?.url : null) ?? null,
         sourceLabel: symbol === "BTC" || symbol === "ETH" ? "行情源（币安不可达）" : null,
         historyJson: history.length ? JSON.stringify(history) : null,
       };
@@ -517,6 +553,7 @@ let abandonedSeq = 0;
 // 400-char snippets: keeps the extraction prompt lean (~35KB, not ~70KB).
 async function searchGroup(
   ctx: Ctx, label: string, query: string,
+  opts: { maxHits?: number; snippetChars?: number } = {},
 ): Promise<{ label: string; hits: SearchHit[] }> {
   const search = ctx.tool.web_search(query);
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -539,11 +576,13 @@ async function searchGroup(
       }, SEARCH_TIMEOUT_MS);
     }),
   ]).finally(() => clearTimeout(timer));
-  const hits = result.content.results.slice(0, 4).map((r) => ({
-    title: r.title,
+  const parsed = webSearchContent.safeParse(result.content);
+  if (!parsed.success) throw new Error(`${label} 搜索结果格式异常`);
+  const hits = (parsed.data.results ?? []).slice(0, opts.maxHits ?? 4).map((r) => ({
+    title: r.title ?? "",
     url: r.url ?? "",
     source: r.source ?? "",
-    snippet: (r.snippet ?? "").slice(0, 400),
+    snippet: (r.snippet ?? "").slice(0, opts.snippetChars ?? 400),
   }));
   return { label, hits };
 }
@@ -582,11 +621,21 @@ function refreshIntel(ctx: Ctx) {
       const monthYear = new Intl.DateTimeFormat("en-US", {
         timeZone: "Asia/Shanghai", month: "long", year: "numeric",
       }).format(new Date());
-      const searches: { label: string; query: string }[] = [
+      // Earnings dates sit in calendar tables deep inside snippets, so
+      // those groups keep more hits with longer snippets; the query names
+      // the next two months, when the upcoming reports actually fall.
+      const monthAhead = (n: number) => new Intl.DateTimeFormat("en-US", {
+        timeZone: "Asia/Shanghai", month: "long", year: "numeric",
+      }).format(new Date(Date.now() + n * 30 * 86400_000));
+      const earningsMonths = `${monthAhead(1)} ${monthAhead(2)}`;
+      const searches: { label: string; query: string; maxHits?: number; snippetChars?: number }[] = [
         { label: "ETF资金流", query: `US spot Bitcoin ETF daily net flow latest trading day and previous days this week IBIT FBTC inflow outflow ${today}` },
         { label: "恐惧贪婪指数", query: `crypto fear and greed index today value ${today}` },
         { label: "财库公司持仓", query: `Strategy MSTR Strive ASST Twenty One XXI Metaplanet MARA Bitcoin holdings total BTC latest purchase or sale disclosure ${monthYear}` },
-        { label: "财报日期", query: `AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR next earnings date upcoming` },
+        // Two earnings groups: one 12-ticker query only surfaced 1 date in
+        // the top snippets (2026-12-22/23 checks), starving the calendar.
+        { label: "财报日期（七姐妹）", query: `big tech earnings calendar report dates AAPL MSFT NVDA AMZN GOOGL META TSLA ${earningsMonths}`, maxHits: 6, snippetChars: 1500 },
+        { label: "财报日期（自选）", query: `MU Micron SNDK SanDisk MSTR Strategy ANT Anthropic SPCX SpaceX earnings report date ${earningsMonths}`, maxHits: 6, snippetChars: 1500 },
         { label: "经济数据日历", query: `US economic calendar next two weeks PCE CPI GDP jobs report Federal Reserve FOMC release dates times Eastern ${today}` },
         { label: "美股休市日历", query: `NYSE Nasdaq market holidays early close schedule next 60 days from ${today}` },
         { label: "美联储利率与FOMC", query: `Federal Reserve federal funds target rate range current last rate change next FOMC meeting dates CME FedWatch probability next meeting ${today}` },
@@ -611,7 +660,7 @@ function refreshIntel(ctx: Ctx) {
             const item = searches[idx];
             if (!item) break;
             try {
-              settled[idx] = { status: "fulfilled", value: await searchGroup(ctx, item.label, item.query) };
+              settled[idx] = { status: "fulfilled", value: await searchGroup(ctx, item.label, item.query, item) };
             } catch (reason) {
               settled[idx] = { status: "rejected", reason };
             }
@@ -633,7 +682,7 @@ function refreshIntel(ctx: Ctx) {
         `etf: the most recent US spot BTC ETF daily net flow figure (signed USD millions); etf.history lists each recent trading day net flow explicitly stated in snippets, oldest first.`,
         `fear_greed: the most recent crypto fear & greed reading (prefer CoinMarketCap if present).`,
         `treasury: one entry per company among MSTR, ASST, XXI, 3350.T (Metaplanet), MARA when holdings or a recent disclosed buy/sell is stated. latest_action_cn states the disclosed fact only.`,
-        `earnings: next upcoming earnings date per ticker among AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR, only dates on/after ${today}.`,
+        `earnings: next upcoming earnings date per ticker among AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR, only dates on/after ${today}. Earnings calendar snippets contain tables listing many tickers — extract every one of these tickers whose date is stated anywhere in the snippets, not just the first.`,
         `econ: major US releases (PCE, CPI, PPI, GDP, jobs report, retail sales, FOMC decision, Fed speeches only if major) scheduled within the next 21 days from ${today}, with Eastern datetime. Convert any stated time to US Eastern 24h.`,
         `holidays: NYSE/Nasdaq full closures and early closes within the next 60 days from ${today}.`,
         `fed: current target range, last change, next FOMC dates, market-implied expectations (label source and as-of date in the sentence; fill expectations[] with each stated outcome probability and keep expectations_cn as the sourced sentence; if no probability figure is stated, leave both empty/null), balance sheet/QT-QE status, and up to 4 recent statements by Fed officials (Chair Kevin Warsh first; Warsh has been Fed Chair since 2026-05-22, succeeding Jerome Powell — never refer to Powell as the current chair) from the last 14 days.`,
@@ -767,6 +816,53 @@ function refreshIntel(ctx: Ctx) {
           const r = riskById.get(id);
           return r ? [r] : [];
         });
+        // Calendar sections merge per item, never wholesale: extraction
+        // routinely returns a partial list (2026-12-22: earnings 8 -> 1,
+        // 2026-12-23: holidays lost Jan 1), and replacing the whole list
+        // with that fragment silently deletes verified entries.
+        // Earnings: per symbol; a fresh date replaces the old one unless
+        // it jumps implausibly far (>45 days) past a still-upcoming old
+        // date, which usually means the snippet named a later quarter.
+        const earningsBySymbol = new Map(
+          pruneEarnings(prev.earnings).map((e) => [e.symbol, e]),
+        );
+        for (const e of freshEarnings) {
+          const old = earningsBySymbol.get(e.symbol);
+          const jumpDays = old
+            ? (Date.parse(e.date) - Date.parse(old.date)) / 86400_000
+            : 0;
+          if (!old || old.date < etTodayStr() || Math.abs(jumpDays) <= 45) {
+            earningsBySymbol.set(e.symbol, e);
+          }
+        }
+        const earnings = [...earningsBySymbol.values()]
+          .sort((a, b) => a.date.localeCompare(b.date) || a.symbol.localeCompare(b.symbol));
+        // Holidays: per ET date, fresh entry wins.
+        const holidaysByDate = new Map(
+          pruneHolidays(prev.holidays).map((h) => [h.date, h]),
+        );
+        for (const h of freshHolidays) holidaysByDate.set(h.date, h);
+        const holidays = [...holidaysByDate.values()]
+          .sort((a, b) => a.date.localeCompare(b.date));
+        // Econ: per (datetime, name); a fresh entry also supersedes an old
+        // entry at the same time sharing a core keyword, so reworded
+        // duplicates of the same release don't accumulate.
+        const ECON_KEYWORDS = ["PCE", "GDP", "CPI", "PPI", "就业", "失业金", "零售", "耐用品", "消费者信心", "FOMC", "国内生产总值"];
+        const econKey = (e: Intel["econ"][number]) =>
+          `${e.datetime_et}|${e.name_cn.replace(/[\s·・,，。:：()（）]/g, "")}`;
+        const econByKey = new Map(pruneEcon(prev.econ).map((e) => [econKey(e), e]));
+        for (const e of freshEcon) {
+          for (const [k, old] of econByKey) {
+            if (old.datetime_et === e.datetime_et &&
+                ECON_KEYWORDS.some((w) => e.name_cn.includes(w) && old.name_cn.includes(w))) {
+              econByKey.delete(k);
+            }
+          }
+          econByKey.set(econKey(e), e);
+        }
+        const econ = [...econByKey.values()]
+          .sort((a, b) => a.datetime_et.localeCompare(b.datetime_et))
+          .slice(0, 40);
         merged = {
           partial_failed: data.partial_failed,
           section_updated_at: {},
@@ -776,11 +872,11 @@ function refreshIntel(ctx: Ctx) {
           fear_greed:
             data.fear_greed?.value != null ? data.fear_greed : prev.fear_greed,
           treasury: [...treasuryBySymbol.values()],
-          earnings: freshEarnings.length ? freshEarnings : pruneEarnings(prev.earnings),
-          econ: freshEcon.length ? freshEcon : pruneEcon(prev.econ),
+          earnings,
+          econ,
           fed: fedEmpty(data.fed) ? prev.fed : data.fed,
           risks,
-          holidays: freshHolidays.length ? freshHolidays : pruneHolidays(prev.holidays),
+          holidays,
         };
       }
       // Apply explicit clears: drop the retained old value for sections
@@ -790,6 +886,25 @@ function refreshIntel(ctx: Ctx) {
         else if (key === "fear_greed") merged.fear_greed = null;
         else if (key === "fed") merged.fed = null;
         else merged[key] = [];
+      }
+      // A calendar extraction covering only a fragment of the merged list
+      // verified just that fragment; the retained remainder is unverified,
+      // so the section neither stamps fresh nor reports "fresh" — it ages
+      // into the stale label instead of masking partial coverage.
+      const partialSections = new Set<string>();
+      // Earnings completeness is judged against the expected ticker
+      // coverage (watchlist minus QQQ), not the merged count: once the
+      // stored list itself is fragmentary, a 1-of-1 extraction would
+      // otherwise look complete and stamp fresh (2026-12-23 check).
+      const EARNINGS_TICKERS = WATCHLIST.filter((s) => s !== "QQQ");
+      if (freshEarnings.length > 0 &&
+          (new Set(freshEarnings.map((e) => e.symbol)).size * 2 < EARNINGS_TICKERS.length ||
+            merged.earnings.length * 2 < EARNINGS_TICKERS.length)) {
+        partialSections.add("earnings");
+      }
+      if (freshHolidays.length > 0 &&
+          new Set(freshHolidays.map((h) => h.date)).size < merged.holidays.length) {
+        partialSections.add("holidays");
       }
       // Per-section data age: fresh or cleared sections stamp now; retained
       // sections keep their previous stamp so the UI can flag stale data
@@ -812,7 +927,8 @@ function refreshIntel(ctx: Ctx) {
       // UI needs to age an empty section instead of losing track of it.
       merged.section_updated_at = Object.fromEntries(
         INTEL_SECTIONS.flatMap((key) => {
-          const stamp = freshSections[key] || clearedSections.includes(key)
+          const stamp = (freshSections[key] && !partialSections.has(key)) ||
+              clearedSections.includes(key)
             ? nowIso
             : prevSectionAt[key] ?? (sectionHasData[key] ? prevStamp : undefined);
           return stamp ? [[key, stamp]] : [];
@@ -825,7 +941,7 @@ function refreshIntel(ctx: Ctx) {
         etf: ["ETF资金流"],
         fear_greed: ["恐惧贪婪指数"],
         treasury: ["财库公司持仓"],
-        earnings: ["财报日期"],
+        earnings: ["财报日期（七姐妹）", "财报日期（自选）"],
         econ: ["经济数据日历"],
         fed: ["美联储利率与FOMC", "美联储资产负债表", "美联储官员表态"],
         risks: ["全球央行紧缩", "美元日元", "霍尔木兹油价", "AI债务信用"],
@@ -844,7 +960,7 @@ function refreshIntel(ctx: Ctx) {
       merged.section_state = Object.fromEntries(
         INTEL_SECTIONS.map((key) => [
           key,
-          freshSections[key]
+          freshSections[key] && !partialSections.has(key)
             ? "fresh"
             : clearedSections.includes(key)
               ? "cleared"
