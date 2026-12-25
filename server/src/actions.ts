@@ -94,7 +94,7 @@ export const intelSchema = z.object({
   treasury: z.array(
     z.object({
       symbol: z.string().describe("Ticker, one of MSTR ASST XXI 3350.T MARA"),
-      btc_holdings: z.number().nullable().describe("Total BTC held, in BTC"),
+      btc_holdings: z.number().nullable().describe("Total BTC held, in BTC, exact disclosed figure — never rounded to the nearest thousand; if the snippet states an exact holdings count, use it verbatim"),
       avg_cost_usd: z.number().nullable().describe("Average purchase cost per BTC in USD if disclosed"),
       latest_action_cn: z.string().nullable().describe("Latest disclosed buy/sell fact in Simplified Chinese with quantity and date if stated. Facts only, no advice, no signal interpretation beyond what was disclosed."),
       action_date: z.string().nullable().describe("Date of latest action/disclosure, YYYY-MM-DD if known"),
@@ -215,6 +215,23 @@ function pruneHolidays<T extends { date: string }>(rows: T[]): T[] {
   return rows.filter((r) => DATE_RE.test(r.date) && r.date >= today);
 }
 
+// Treasury cards show btc_holdings as the headline and latest_action_cn as
+// the body, so the two must agree. Extraction sometimes takes a rounded
+// headline figure (44,000) while the exact disclosed count (44,055) sits in
+// the action text; when the headline is a round thousand and the text states
+// a nearby exact holdings count, the exact count wins. Buy quantities
+// (买入500枚) never match: only 持仓/持有/增至 phrasing counts as holdings.
+function reconcileTreasuryHoldings<T extends { btc_holdings: number | null; latest_action_cn: string | null }>(t: T): T {
+  const held = t.btc_holdings;
+  if (held == null || held <= 0 || held % 1000 !== 0 || !t.latest_action_cn) return t;
+  const m = t.latest_action_cn.match(/(?:持仓|持有|增至)\s*(?:为|达|约)?\s*([\d,]+)\s*枚/);
+  if (!m?.[1]) return t;
+  const exact = Number(m[1].replace(/,/g, ""));
+  if (!Number.isFinite(exact) || exact < 1000 || exact === held) return t;
+  if (Math.abs(exact - held) / held > 0.02) return t;
+  return { ...t, btc_holdings: exact };
+}
+
 const quoteSchema = z.object({
   symbol: z.string(),
   name: z.string(),
@@ -297,6 +314,10 @@ export const Actions = {
             const clean = sanitizeIntelUrls(parsed.data);
             intel = {
               ...clean,
+              // Same headline/body alignment as save-time, so rows stored
+              // before the rule display consistently right away; the
+              // stored row itself is corrected on the next refresh save.
+              treasury: clean.treasury.map(reconcileTreasuryHoldings),
               earnings: pruneEarnings(clean.earnings),
               econ: pruneEcon(clean.econ),
               holidays: pruneHolidays(clean.holidays),
@@ -681,7 +702,7 @@ function refreshIntel(ctx: Ctx) {
         `Copy source_url and source_title exactly from the result each fact came from.`,
         `etf: the most recent US spot BTC ETF daily net flow figure (signed USD millions); etf.history lists each recent trading day net flow explicitly stated in snippets, oldest first.`,
         `fear_greed: the most recent crypto fear & greed reading (prefer CoinMarketCap if present).`,
-        `treasury: one entry per company among MSTR, ASST, XXI, 3350.T (Metaplanet), MARA when holdings or a recent disclosed buy/sell is stated. latest_action_cn states the disclosed fact only.`,
+        `treasury: one entry per company among MSTR, ASST, XXI, 3350.T (Metaplanet), MARA when holdings or a recent disclosed buy/sell is stated. btc_holdings must be the exact disclosed holdings figure, never rounded to the nearest thousand (e.g. 44055, not 44000); when a snippet gives both a rounded headline figure and an exact count, use the exact count, and any holdings figure stated in latest_action_cn must match btc_holdings exactly. latest_action_cn states the disclosed fact only.`,
         `earnings: next upcoming earnings date per ticker among AAPL MSFT NVDA AMZN GOOGL META TSLA ANT MU SNDK SPCX MSTR, only dates on/after ${today}. Earnings calendar snippets contain tables listing many tickers — extract every one of these tickers whose date is stated anywhere in the snippets, not just the first.`,
         `econ: major US releases (PCE, CPI, PPI, GDP, jobs report, retail sales, FOMC decision, Fed speeches only if major) scheduled within the next 21 days from ${today}, with Eastern datetime. Convert any stated time to US Eastern 24h.`,
         `holidays: NYSE/Nasdaq full closures and early closes within the next 60 days from ${today}.`,
@@ -887,6 +908,9 @@ function refreshIntel(ctx: Ctx) {
         else if (key === "fed") merged.fed = null;
         else merged[key] = [];
       }
+      // Headline holdings must match the exact count in the card body,
+      // including retained rows extracted before this rule existed.
+      merged.treasury = merged.treasury.map(reconcileTreasuryHoldings);
       // A calendar extraction covering only a fragment of the merged list
       // verified just that fragment; the retained remainder is unverified,
       // so the section neither stamps fresh nor reports "fresh" — it ages

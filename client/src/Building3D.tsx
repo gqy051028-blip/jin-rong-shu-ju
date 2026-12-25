@@ -1,4 +1,8 @@
 // Real-time 3D isometric cutaway "金融指挥大楼" (Three.js).
+// Christmas skin (default, toggleable back to the original in one tap):
+// snow roof/ground, garland string lights, big tree with a BTC topper,
+// snowman, red carpet, Santa hats and falling snow live in a separate
+// decoration layer, so the original building/data/characters stay intact.
 // Dark navy night building, 3 glass floors, glowing data screens drawn from
 // the live dashboard data, and the 7 scheduled-task characters walking
 // around their rooms with floating speech-bubble labels (HTML overlay
@@ -49,6 +53,7 @@ type RegisterTexture = (tex: THREE.CanvasTexture, draw: DrawScreen) => THREE.Can
 
 interface Props {
   day: boolean;
+  christmas: boolean;
   crew: Crew3DInput[];
   screen: ScreenData;
   floor: "all" | "4F" | "3F" | "2F" | "1F";
@@ -83,6 +88,23 @@ function shiftLabel(now = new Date()): string {
   if (h >= 5 && h < 9) return "晨间盯盘中";
   if (h >= 9 && h < 18) return "白班盯盘中";
   return "夜班盯盘中";
+}
+
+// Christmas board greeting follows the Beijing date: 平安夜 on Dec 24,
+// 圣诞快乐 on Dec 25 and any other date the 圣诞版 skin is shown.
+function xmasGreeting(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
+  }).formatToParts(now);
+  const month = Number(parts.find((p) => p.type === "month")?.value);
+  const day = Number(parts.find((p) => p.type === "day")?.value);
+  return month === 12 && day === 24 ? "平安夜快乐" : "圣诞快乐";
+}
+
+function beijingClock(now = new Date()): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(now);
 }
 
 function canvasTexture(w: number, h: number, draw: (g: CanvasRenderingContext2D) => void): THREE.CanvasTexture {
@@ -580,6 +602,191 @@ function makeCharacter(colorCss: string, name = ""): CharRig {
   return { group, legL, legR, armL, armR, head, body, trayGroup };
 }
 
+
+// ---------- Christmas decoration builders (toggleable layer) ----------
+const SNOW = 0xf4f8fc;
+const PINE = 0x1e5c3a;
+const PINE_DARK = 0x17452c;
+
+function makeSantaHat(): THREE.Group {
+  const hat = new THREE.Group();
+  const brim = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.24, 0.25, 0.09, 16),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }),
+  );
+  brim.position.y = 0.14;
+  hat.add(brim);
+  const cone = new THREE.Mesh(
+    new THREE.ConeGeometry(0.21, 0.38, 16),
+    new THREE.MeshStandardMaterial({ color: 0xc0392b, roughness: 0.75 }),
+  );
+  cone.position.set(0.05, 0.34, 0);
+  cone.rotation.z = -0.38;
+  cone.castShadow = false;
+  hat.add(cone);
+  const pom = new THREE.Mesh(
+    new THREE.SphereGeometry(0.075, 10, 8),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95 }),
+  );
+  pom.position.set(0.2, 0.47, 0);
+  hat.add(pom);
+  hat.rotation.z = 0.1;
+  return hat;
+}
+
+// Layered pine with snow-dusted tiers; optional ornaments for the big tree.
+function makePine(height: number, ornaments = false): THREE.Group {
+  const tree = new THREE.Group();
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(height * 0.045, height * 0.06, height * 0.16, 10),
+    new THREE.MeshStandardMaterial({ color: 0x5a3d24, roughness: 0.9 }),
+  );
+  trunk.position.y = height * 0.08;
+  tree.add(trunk);
+  const tiers = 4;
+  const ornColors = [0xd92d20, 0xf0b90b, 0x4f8ff7, 0xff7aa8, 0xffd27a];
+  for (let i = 0; i < tiers; i++) {
+    const t = i / tiers;
+    const r = height * 0.34 * (1 - t * 0.62);
+    const tierH = height * 0.34;
+    const y = height * 0.14 + i * height * 0.2;
+    const cone = new THREE.Mesh(
+      new THREE.ConeGeometry(r, tierH, 18),
+      new THREE.MeshStandardMaterial({ color: i % 2 ? PINE : PINE_DARK, roughness: 0.95 }),
+    );
+    cone.position.y = y + tierH / 2;
+    cone.castShadow = true;
+    tree.add(cone);
+    // snow resting on the upper part of each tier
+    const snowCap = new THREE.Mesh(
+      new THREE.ConeGeometry(r * 0.62, tierH * 0.55, 18),
+      new THREE.MeshStandardMaterial({ color: SNOW, roughness: 0.95 }),
+    );
+    snowCap.position.y = y + tierH * 0.72;
+    snowCap.castShadow = false;
+    tree.add(snowCap);
+    if (ornaments) {
+      const n = 9 - i;
+      for (let j = 0; j < n; j++) {
+        const a = (j / n) * Math.PI * 2 + i * 0.7;
+        const rr = r * 0.88;
+        const orn = new THREE.Mesh(
+          new THREE.SphereGeometry(height * 0.028, 10, 8),
+          new THREE.MeshStandardMaterial({
+            color: ornColors[(i * 3 + j) % ornColors.length],
+            roughness: 0.3, metalness: 0.5,
+            emissive: ornColors[(i * 3 + j) % ornColors.length], emissiveIntensity: 0.35,
+          }),
+        );
+        orn.position.set(Math.cos(a) * rr, y + tierH * 0.22, Math.sin(a) * rr);
+        orn.castShadow = false;
+        tree.add(orn);
+      }
+    }
+  }
+  return tree;
+}
+
+function makeGift(size: number, color: number, ribbon: number): THREE.Group {
+  const gift = new THREE.Group();
+  gift.add(place(box(size, size * 0.72, size, color, { rough: 0.55 }), 0, size * 0.36, 0));
+  gift.add(place(box(size * 1.04, size * 0.16, size * 1.04, color, { rough: 0.5 }), 0, size * 0.78, 0));
+  const rib = { emissive: ribbon, emissiveIntensity: 0.25, rough: 0.4 };
+  gift.add(place(box(size * 0.2, size * 0.9, size * 1.06, ribbon, rib), 0, size * 0.45, 0));
+  gift.add(place(box(size * 1.06, size * 0.9, size * 0.2, ribbon, rib), 0, size * 0.45, 0));
+  const bow = new THREE.Mesh(
+    new THREE.SphereGeometry(size * 0.14, 10, 8),
+    new THREE.MeshStandardMaterial({ color: ribbon, roughness: 0.45 }),
+  );
+  bow.position.y = size * 0.92;
+  bow.scale.y = 0.6;
+  gift.add(bow);
+  return gift;
+}
+
+function makeSnowman(): THREE.Group {
+  const man = new THREE.Group();
+  const snowMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95 });
+  [[0.52, 0.46], [0.38, 1.18], [0.27, 1.72]].forEach(([r = 0.4, y = 0]) => {
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 16), snowMat);
+    ball.position.y = y;
+    ball.castShadow = true;
+    man.add(ball);
+  });
+  const coal = new THREE.MeshBasicMaterial({ color: 0x14181f });
+  [-0.09, 0.09].forEach((x) => {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), coal);
+    eye.position.set(x, 1.8, 0.25);
+    man.add(eye);
+  });
+  [1.32, 1.14].forEach((y) => {
+    const btn = new THREE.Mesh(new THREE.SphereGeometry(0.04, 8, 8), coal);
+    btn.position.set(0, y, 0.36);
+    man.add(btn);
+  });
+  const nose = new THREE.Mesh(
+    new THREE.ConeGeometry(0.055, 0.34, 10),
+    new THREE.MeshStandardMaterial({ color: 0xf07d1a, roughness: 0.7 }),
+  );
+  nose.rotation.x = Math.PI / 2;
+  nose.position.set(0, 1.71, 0.38);
+  man.add(nose);
+  // red scarf: ring + hanging tail
+  const scarfMat = new THREE.MeshStandardMaterial({ color: 0xc0392b, roughness: 0.85 });
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.26, 0.09, 10, 20), scarfMat);
+  ring.rotation.x = Math.PI / 2;
+  ring.position.y = 1.47;
+  man.add(ring);
+  man.add(place(box(0.17, 0.52, 0.06, 0xc0392b, { rough: 0.85 }), 0.16, 1.18, 0.34));
+  // stick arms
+  [-1, 1].forEach((side) => {
+    const arm = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.025, 0.035, 0.85, 8),
+      new THREE.MeshStandardMaterial({ color: 0x5a3d24, roughness: 0.95 }),
+    );
+    arm.position.set(side * 0.55, 1.32, 0);
+    arm.rotation.z = side * 1.05;
+    man.add(arm);
+  });
+  const hat = makeSantaHat();
+  hat.scale.setScalar(1.15);
+  hat.position.y = 1.78;
+  man.add(hat);
+  return man;
+}
+
+function makeLampPost(): THREE.Group {
+  const lamp = new THREE.Group();
+  const iron = { metal: 0.6, rough: 0.45 };
+  lamp.add(place(box(0.3, 0.12, 0.3, 0x1b2c4d, iron), 0, 0.06, 0));
+  const pole = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.045, 0.06, 1.9, 10),
+    new THREE.MeshStandardMaterial({ color: 0x1b2c4d, metalness: 0.6, roughness: 0.45 }),
+  );
+  pole.position.y = 1.05;
+  pole.castShadow = true;
+  lamp.add(pole);
+  const globe = new THREE.Mesh(
+    new THREE.SphereGeometry(0.17, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xffd9a0 }),
+  );
+  globe.position.y = 2.12;
+  lamp.add(globe);
+  const cap = new THREE.Mesh(
+    new THREE.ConeGeometry(0.28, 0.22, 12),
+    new THREE.MeshStandardMaterial({ color: 0x14294d, roughness: 0.6 }),
+  );
+  cap.position.y = 2.36;
+  lamp.add(cap);
+  const snowTop = new THREE.Mesh(
+    new THREE.ConeGeometry(0.2, 0.14, 12),
+    new THREE.MeshStandardMaterial({ color: SNOW, roughness: 0.95 }),
+  );
+  snowTop.position.y = 2.44;
+  lamp.add(snowTop);
+  return lamp;
+}
+
 // ---------- screens ----------
 function drawBigScreen(g: CanvasRenderingContext2D, s: ScreenData): void {
     g.fillStyle = "#050f22";
@@ -764,7 +971,7 @@ interface CharState {
   lastZ?: number;
 }
 
-export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolStatus }: Props) {
+export function Building3D({ day, christmas, crew, screen, floor, zoom, onSelect, onPatrolStatus }: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const bubbleRefs = useRef(new Map<string, HTMLButtonElement>());
   const stateRef = useRef({ floor, zoom, onSelect, crew, onPatrolStatus });
@@ -774,7 +981,10 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
   const redrawRef = useRef<{ tex: THREE.CanvasTexture; draw: DrawScreen }[]>([]);
   const dayRef = useRef(day);
   dayRef.current = day;
+  const christmasRef = useRef(christmas);
+  christmasRef.current = christmas;
   const applyThemeRef = useRef<((d: boolean) => void) | null>(null);
+  const applyChristmasRef = useRef<((x: boolean) => void) | null>(null);
   // Lightweight change key from the fields the screens actually draw,
   // instead of serializing the whole ScreenData object every render.
   // Length-prefixed fields make the encoding injective: field text that
@@ -795,8 +1005,11 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     // registered updaters in place (no WebGL scene rebuild).
     const day = dayRef.current;
     let themeDay = day;
-    const themeUpdaters: ((d: boolean) => void)[] = [];
-    const onTheme = (fn: (d: boolean) => void) => { themeUpdaters.push(fn); };
+    let xmas = christmasRef.current;
+    // Updaters receive (day, christmas) so either toggle re-applies cleanly;
+    // the original look is exactly the christmas=false branch.
+    const themeUpdaters: ((d: boolean, x: boolean) => void)[] = [];
+    const onTheme = (fn: (d: boolean, x: boolean) => void) => { themeUpdaters.push(fn); };
     // Give a mesh its own material clone (box() materials are cached/shared)
     // and recolor it on theme switch.
     const themedColor = (mesh: THREE.Mesh, dayColor: number, nightColor: number) => {
@@ -804,9 +1017,44 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       mesh.material = m;
       onTheme((d) => m.color.setHex(d ? dayColor : nightColor));
     };
+    // Like themedColor, with a separate snow palette for the Christmas skin.
+    const themedXmasColor = (
+      mesh: THREE.Mesh,
+      orig: { day: number; night: number },
+      snow: { day: number; night: number },
+    ) => {
+      const m = (mesh.material as THREE.MeshStandardMaterial).clone();
+      mesh.material = m;
+      const apply = (d: boolean, x: boolean) => {
+        const c = x ? snow : orig;
+        m.color.setHex(d ? c.day : c.night);
+      };
+      apply(themeDay, xmas);
+      onTheme(apply);
+    };
+    // Christmas decoration layer + toggle state, declared up front because
+    // guards/sign/characters register into it while the scene is built.
+    const xmasGroup = new THREE.Group();
+    xmasGroup.visible = xmas;
+    const santaHats: THREE.Group[] = [];
+    const twinkleMats: THREE.MeshBasicMaterial[] = [];
+    let origSign: THREE.Mesh | null = null;
+    let redrawXmasSign: (() => void) | null = null;
+    let treeCoin: THREE.Mesh | null = null;
+    let snowfall: { points: THREE.Points; speeds: Float32Array } | null = null;
+    let fitRecompute: (() => void) | null = null;
+    const applyChristmas = (x: boolean) => {
+      xmas = x;
+      xmasGroup.visible = x;
+      santaHats.forEach((h) => { h.visible = x; });
+      if (origSign) origSign.visible = !x;
+      for (const fn of themeUpdaters) fn(themeDay, x);
+      fitRecompute?.();
+    };
+    applyChristmasRef.current = applyChristmas;
     applyThemeRef.current = (d) => {
       themeDay = d;
-      for (const fn of themeUpdaters) fn(d);
+      for (const fn of themeUpdaters) fn(d, xmas);
     };
     const redrawables: { tex: THREE.CanvasTexture; draw: DrawScreen }[] = [];
     const register: RegisterTexture = (tex, draw) => {
@@ -829,6 +1077,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
+    scene.add(xmasGroup);
     const fog = new THREE.Fog(day ? 0xdcecf8 : 0x050b1a, 34, 78);
     scene.fog = fog;
     onTheme((d) => fog.color.setHex(d ? 0xdcecf8 : 0x050b1a));
@@ -863,9 +1112,10 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     fill.position.set(-12, 8, 14);
     scene.add(fill);
     [1.9, 4.8, 7.7, 10.55].forEach((y) => {
-      const p = new THREE.PointLight(0xffc37a, 22, 12, 1.8);
+      const p = new THREE.PointLight(0xffc37a, xmas ? 31 : 22, 12, 1.8);
       p.position.set(0, y, 0.6);
       scene.add(p);
+      onTheme((_d, x) => { p.intensity = x ? 31 : 22; });
     });
 
     // environment: ground, stars, moon, distant towers
@@ -877,9 +1127,9 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     ground.position.y = -0.32;
     ground.receiveShadow = true;
     scene.add(ground);
-    themedColor(ground, 0xb9cfe4, 0x07142c);
+    themedXmasColor(ground, { day: 0xb9cfe4, night: 0x07142c }, { day: 0xe9f1f9, night: 0x2c4266 });
     const plaza = box(15.5, 0.3, 10.4, day ? 0x8fb0d4 : 0x0a1e40, { rough: 0.95 });
-    themedColor(plaza, 0x8fb0d4, 0x0a1e40);
+    themedXmasColor(plaza, { day: 0x8fb0d4, night: 0x0a1e40 }, { day: 0xf2f6fb, night: 0x5a7198 });
     place(plaza, 0, -0.16, 1.0);
     scene.add(plaza);
 
@@ -905,13 +1155,18 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       doorGrp.add(place(box(3.2, 0.08, 1.0, 0x1d4076), 0, 0.02, 0.8));
       place(doorGrp, 0, 0, 1.98);
       scene.add(doorGrp);
-      const doorLight = new THREE.PointLight(0xffc37a, 14, 7, 1.8);
+      const doorLight = new THREE.PointLight(0xffc37a, xmas ? 20 : 14, 7, 1.8);
       doorLight.position.set(0, 2.3, 3.2);
       scene.add(doorLight);
+      onTheme((_d, x) => { doorLight.intensity = x ? 20 : 14; });
 
       // two guards flanking the door
       [-1.05, 1.05].forEach((x, i) => {
         const rig = makeCharacter("#4f8ff7", "保安");
+        const hat = makeSantaHat();
+        hat.visible = xmas;
+        rig.head.add(hat);
+        santaHats.push(hat);
         rig.group.position.set(x, 0, 2.85);
         scene.add(rig.group);
         guards.push({ rig, x, phase: i * 2.4 });
@@ -1095,8 +1350,12 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     const WALL = day ? 0xd7e5f4 : 0x16335f;
     const SLAB = day ? 0xb9cfe8 : 0x16305c;
     const glassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x5aa0ff, transparent: true, opacity: 0.09, roughness: 0.15, metalness: 0,
-      depthWrite: false, side: THREE.DoubleSide,
+      color: xmas ? 0xffd9a0 : 0x5aa0ff, transparent: true, opacity: xmas ? 0.12 : 0.09,
+      roughness: 0.15, metalness: 0, depthWrite: false, side: THREE.DoubleSide,
+    });
+    onTheme((_d, x) => {
+      glassMat.color.setHex(x ? 0xffd9a0 : 0x5aa0ff);
+      glassMat.opacity = x ? 0.12 : 0.09;
     });
 
     (Object.keys(FLOOR_BASE) as ("1F" | "2F" | "3F" | "4F")[]).forEach((f) => {
@@ -1157,6 +1416,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     });
     // Keep the sign in step with the viewer's clock (check every 30s).
     const signTimer = window.setInterval(() => {
+      redrawXmasSign?.(); // Beijing clock on the Christmas board
       const next = shiftLabel();
       if (next === signShift) return;
       signShift = next;
@@ -1169,6 +1429,8 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
     const sign = screenPlane(5.6, 0.7, signTex);
     (sign.material as THREE.MeshBasicMaterial).transparent = true;
     place(sign, -3.2, 13.62, 2.25);
+    sign.visible = !xmas;
+    origSign = sign;
     building.add(sign);
     const antenna = new THREE.Mesh(
       new THREE.CylinderGeometry(0.03, 0.03, 1.7, 8),
@@ -1461,10 +1723,330 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       hearts.push(h);
     }
 
+
+    // ---------- Christmas skin (separate layer; original stays intact) ----------
+    {
+      const snowMat = new THREE.MeshStandardMaterial({ color: SNOW, roughness: 0.95 });
+      const snowBox = (w: number, h: number, d: number, x: number, y: number, z: number) => {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), snowMat);
+        m.position.set(x, y, z);
+        m.castShadow = false;
+        m.receiveShadow = true;
+        xmasGroup.add(m);
+        return m;
+      };
+
+      // snow caps: roof, floor ledges, elevator top, door canopy, cars, labels
+      snowBox(16.0, 0.14, 5.2, 0, 13.27, -0.15);
+      (["2F", "3F", "4F"] as const).forEach((f) => {
+        snowBox(15.95, 0.09, 0.42, 0, FLOOR_BASE[f] + 0.03, 2.08);
+      });
+      snowBox(1.45, 0.12, 1.55, ELEV_X, 13.57, ELEV_Z);
+      snowBox(3.2, 0.1, 1.25, 0, 2.62, 2.53);
+      snowBox(1.05, 0.07, 1.45, -3.9, 1.05, 4.33); // BMW i7 roof
+      snowBox(1.05, 0.07, 1.75, 3.9, 1.43, 4.27); // Range Rover roof
+      snowBox(1.9, 0.08, 0.14, -2.0, 1.05, 4.56);
+      snowBox(2.45, 0.08, 0.14, 1.95, 1.05, 4.56);
+      // snow drifts along the plaza front and building base
+      [[-6.4, 5.9, 2.6], [0.2, 6.05, 3.4], [6.6, 5.9, 2.4], [-7.3, 2.6, 1.6], [7.35, 1.4, 1.4]].forEach(([x = 0, z = 0, w = 2]) => {
+        const drift = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), snowMat);
+        drift.scale.set(w / 2, 0.16, 0.42);
+        drift.position.set(x, 0.02, z);
+        drift.receiveShadow = true;
+        xmasGroup.add(drift);
+      });
+
+      // ---- garland + string lights (instanced, twinkling) ----
+      const garlandPts: THREE.Vector3[] = [];
+      const bulbPts: { pos: THREE.Vector3; color: number }[] = [];
+      const bulbPalette = [0xffd27a, 0xffd27a, 0xff5a5f, 0xffd27a, 0xf0b90b, 0xffd27a, 0x2ebd85, 0xffd27a, 0x4f8ff7, 0xffd27a];
+      let bulbIdx = 0;
+      const addBulb = (pos: THREE.Vector3) => {
+        bulbPts.push({ pos, color: bulbPalette[bulbIdx % bulbPalette.length] ?? 0xffd27a });
+        bulbIdx += 1;
+      };
+      // swagged run between two points (sag in the middle of each swag)
+      const garlandRun = (from: THREE.Vector3, to: THREE.Vector3, swags: number, sag = 0.2) => {
+        const len = from.distanceTo(to);
+        const steps = Math.max(4, Math.round(len / 0.17));
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const pos = from.clone().lerp(to, t);
+          pos.y -= Math.sin((t * swags % 1) * Math.PI) * sag;
+          garlandPts.push(pos);
+          if (i % 2 === 0) addBulb(pos.clone().add(new THREE.Vector3(0, -0.07, 0.05)));
+        }
+      };
+      // front edge of every floor slab + roof
+      [FLOOR_BASE["2F"], FLOOR_BASE["3F"], FLOOR_BASE["4F"]].forEach((base) => {
+        garlandRun(new THREE.Vector3(-7.85, base - 0.24, 2.3), new THREE.Vector3(7.85, base - 0.24, 2.3), 8);
+      });
+      garlandRun(new THREE.Vector3(-7.9, 13.08, 2.42), new THREE.Vector3(7.9, 13.08, 2.42), 8);
+      // left side edges (visible when rotating)
+      [FLOOR_BASE["2F"], FLOOR_BASE["3F"], FLOOR_BASE["4F"]].forEach((base) => {
+        garlandRun(new THREE.Vector3(-7.98, base - 0.24, 2.2), new THREE.Vector3(-7.98, base - 0.24, -2.5), 3);
+      });
+      garlandRun(new THREE.Vector3(-7.98, 13.08, 2.35), new THREE.Vector3(-7.98, 13.08, -2.65), 3);
+      // door canopy front
+      garlandRun(new THREE.Vector3(-1.55, 2.42, 3.14), new THREE.Vector3(1.55, 2.42, 3.14), 2, 0.14);
+      // elevator shaft front corners: vertical light strings
+      [ELEV_X - 0.62, ELEV_X + 0.62].forEach((x) => {
+        for (let y = 0.35; y < 13.2; y += 0.42) {
+          garlandPts.push(new THREE.Vector3(x, y, ELEV_Z + 0.68));
+          addBulb(new THREE.Vector3(x, y - 0.08, ELEV_Z + 0.73));
+        }
+      });
+
+      // ---- roof sign board: 节日祝福（按北京时间日期）/ gqy 的金融指挥大楼 · 班次 ----
+      const drawXmasSign = (g: CanvasRenderingContext2D) => {
+        g.clearRect(0, 0, 1400, 280);
+        g.fillStyle = "#0a1830";
+        g.beginPath(); g.roundRect(6, 6, 1388, 268, 36); g.fill();
+        g.strokeStyle = "#ff8a2a"; g.lineWidth = 7;
+        g.beginPath(); g.roundRect(6, 6, 1388, 268, 36); g.stroke();
+        g.textAlign = "center";
+        g.shadowColor = "rgba(255,170,60,0.95)";
+        g.shadowBlur = 34;
+        g.fillStyle = "#ffe3ae";
+        fitLine(g, xmasGreeting(), 700, 138, 1250, { size: 128, weight: 800 });
+        g.shadowBlur = 18;
+        g.fillStyle = "#ffd27a";
+        fitLine(g, `gqy 的金融指挥大楼 · 北京时间 ${beijingClock()} · ${shiftLabel()}`, 700, 228, 1250, { size: 62, weight: 700 });
+        g.shadowBlur = 0;
+      };
+      const xmasSignTex = canvasTexture(1400, 280, drawXmasSign);
+      redrawXmasSign = () => {
+        const g = (xmasSignTex.image as HTMLCanvasElement).getContext("2d");
+        if (g) { drawXmasSign(g); xmasSignTex.needsUpdate = true; }
+      };
+      const signBoard = screenPlane(7.8, 1.5, xmasSignTex);
+      (signBoard.material as THREE.MeshBasicMaterial).transparent = true;
+      place(signBoard, 0.1, 14.18, 1.92);
+      xmasGroup.add(signBoard);
+      const boardBack = box(7.95, 1.62, 0.12, 0x0d2148);
+      place(boardBack, 0.1, 14.18, 1.8);
+      xmasGroup.add(boardBack);
+      snowBox(8.0, 0.12, 0.24, 0.1, 15.05, 1.82);
+      [-3.3, 3.5].forEach((x) => {
+        xmasGroup.add(place(box(0.12, 1.0, 0.12, 0x2b4d85, { metal: 0.55, rough: 0.4 }), x, 13.7, 1.78));
+      });
+      garlandRun(new THREE.Vector3(-3.75, 13.38, 2.02), new THREE.Vector3(3.95, 13.38, 2.02), 5, 0.16);
+      const signGlow = new THREE.PointLight(0xffb45e, 13, 11, 1.8);
+      signGlow.position.set(0.1, 14.2, 4.6);
+      xmasGroup.add(signGlow);
+
+      // roof pines
+      [[-6.9, -1.7, 1.55], [-5.7, 1.15, 1.1], [6.95, -1.75, 1.45], [5.85, 1.2, 1.05]].forEach(([x = 0, z = 0, h = 1.5]) => {
+        const pine = makePine(h, true);
+        pine.position.set(x, 13.34, z);
+        xmasGroup.add(pine);
+      });
+
+      // ---- big Christmas tree, front-left, BTC coin topper ----
+      const treePos = new THREE.Vector3(-6.55, 0, 4.35);
+      const bigTree = makePine(4.5, true);
+      bigTree.position.copy(treePos);
+      xmasGroup.add(bigTree);
+      // spiral warm lights around the tree (world coords into the bulb set)
+      for (let i = 0; i < 72; i++) {
+        const t = i / 72;
+        const a = t * Math.PI * 7;
+        const r = 1.42 * (1 - t * 0.72);
+        addBulb(new THREE.Vector3(
+          treePos.x + Math.cos(a) * r,
+          0.55 + t * 3.7,
+          treePos.z + Math.sin(a) * r,
+        ));
+      }
+      const topper = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.44, 0.44, 0.11, 36),
+        [
+          new THREE.MeshBasicMaterial({ color: 0xd97c10 }),
+          new THREE.MeshBasicMaterial({ map: coinTexture() }),
+          new THREE.MeshBasicMaterial({ color: 0xf7931a }),
+        ],
+      );
+      topper.rotation.x = Math.PI / 2;
+      topper.position.set(treePos.x, 4.95, treePos.z);
+      topper.castShadow = false;
+      treeCoin = topper;
+      xmasGroup.add(topper);
+      const treeGlow = new THREE.PointLight(0xffb45e, 17, 9, 1.8);
+      treeGlow.position.set(treePos.x + 0.6, 2.4, treePos.z + 1.4);
+      xmasGroup.add(treeGlow);
+      // gifts under the tree + by the door
+      const giftSpecs: [number, number, number, number, number][] = [
+        [-7.45, 5.35, 0.55, 0xc0392b, 0xf0b90b], [-6.7, 5.65, 0.42, 0x1e5c3a, 0xffd27a],
+        [-5.85, 5.4, 0.5, 0x2456a8, 0xeaf1ff], [-7.6, 4.35, 0.4, 0xf0b90b, 0xc0392b],
+        [-5.7, 4.5, 0.36, 0x8e2a4d, 0xffd27a], [1.72, 3.35, 0.4, 0xc0392b, 0xf0b90b],
+        [-1.75, 3.4, 0.36, 0x1e5c3a, 0xeaf1ff],
+      ];
+      giftSpecs.forEach(([x = 0, z = 0, size = 0.4, color = 0xc0392b, ribbon = 0xf0b90b], i) => {
+        const gift = makeGift(size, color, ribbon);
+        gift.position.set(x, 0, z);
+        gift.rotation.y = i * 0.55;
+        xmasGroup.add(gift);
+      });
+
+      // snowman, street lamps, red carpet, door pines, side pine
+      const snowman = makeSnowman();
+      snowman.position.set(6.6, 0, 5.05);
+      snowman.rotation.y = -0.35;
+      xmasGroup.add(snowman);
+      [[-5.35, 5.85], [5.5, 5.9]].forEach(([x = 0, z = 0]) => {
+        const lamp = makeLampPost();
+        lamp.position.set(x, 0, z);
+        xmasGroup.add(lamp);
+      });
+      const carpet = box(1.7, 0.045, 2.7, 0xa8232a, { rough: 0.95 });
+      carpet.castShadow = false;
+      place(carpet, 0, 0.035, 4.35);
+      xmasGroup.add(carpet);
+      [-0.8, 0.8].forEach((x) => {
+        const trim = box(0.09, 0.055, 2.7, 0xf0b90b, { emissive: 0xf0b90b, emissiveIntensity: 0.35 });
+        trim.castShadow = false;
+        place(trim, x, 0.04, 4.35);
+        xmasGroup.add(trim);
+      });
+      [-1.95, 1.95].forEach((x) => {
+        const pot = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.24, 0.19, 0.34, 12),
+          new THREE.MeshStandardMaterial({ color: 0x8e2a2a, roughness: 0.8 }),
+        );
+        pot.position.set(x, 0.17, 2.8);
+        xmasGroup.add(pot);
+        const pine = makePine(1.25, true);
+        pine.position.set(x, 0.3, 2.8);
+        xmasGroup.add(pine);
+      });
+      const sidePine = makePine(2.6, true);
+      sidePine.position.set(-7.25, 0, 0.9);
+      xmasGroup.add(sidePine);
+      const rightPine = makePine(2.1, true);
+      rightPine.position.set(7.15, 0, 3.55);
+      xmasGroup.add(rightPine);
+
+      // wreath above the door, red bow + berries
+      const wreath = new THREE.Group();
+      const ringMesh = new THREE.Mesh(
+        new THREE.TorusGeometry(0.5, 0.17, 12, 28),
+        new THREE.MeshStandardMaterial({ color: PINE_DARK, roughness: 0.95 }),
+      );
+      ringMesh.castShadow = false;
+      wreath.add(ringMesh);
+      for (let i = 0; i < 14; i++) {
+        const a = (i / 14) * Math.PI * 2;
+        const berry = new THREE.Mesh(
+          new THREE.SphereGeometry(0.055, 8, 8),
+          new THREE.MeshStandardMaterial({
+            color: i % 3 ? 0xd92d20 : 0xffd27a, roughness: 0.35,
+            emissive: i % 3 ? 0xd92d20 : 0xffd27a, emissiveIntensity: 0.5,
+          }),
+        );
+        berry.position.set(Math.cos(a) * 0.5, Math.sin(a) * 0.5, 0.16);
+        wreath.add(berry);
+      }
+      const bowMat = new THREE.MeshStandardMaterial({ color: 0xc0392b, roughness: 0.7 });
+      [-0.5, 0.5].forEach((rz) => {
+        const loop = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.34, 10), bowMat);
+        loop.position.set(rz * 0.32, -0.58, 0.14);
+        loop.rotation.z = rz * 2.2;
+        wreath.add(loop);
+      });
+      const bowKnot = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 8), bowMat);
+      bowKnot.position.set(0, -0.52, 0.16);
+      wreath.add(bowKnot);
+      wreath.position.set(0, 3.08, 2.38);
+      xmasGroup.add(wreath);
+
+      // mini trees inside, clear of workstations/boards
+      const miniSpots: [number, number, number][] = [
+        [6.85, FLOOR_BASE["4F"], -1.55], [-6.95, FLOOR_BASE["3F"], -1.5],
+        [6.95, FLOOR_BASE["2F"], -1.55], [6.9, 0, 0.55], [-6.95, 0, -1.5],
+      ];
+      miniSpots.forEach(([x = 0, y = 0, z = 0]) => {
+        const pine = makePine(1.15, true);
+        pine.position.set(x, y + 0.04, z);
+        xmasGroup.add(pine);
+      });
+
+      // icicles under the roof front edge
+      const icicleGeo = new THREE.ConeGeometry(0.045, 1, 8);
+      const icicles = new THREE.InstancedMesh(icicleGeo, snowMat, 44);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < 44; i++) {
+        const len = 0.16 + ((i * 37) % 10) / 10 * 0.3;
+        dummy.position.set(-7.7 + i * 0.358, 13.02 - len / 2, 2.44);
+        dummy.scale.set(1, len, 1);
+        dummy.rotation.set(Math.PI, 0, 0);
+        dummy.updateMatrix();
+        icicles.setMatrixAt(i, dummy.matrix);
+      }
+      icicles.castShadow = false;
+      xmasGroup.add(icicles);
+
+      // build the instanced garland + twinkling bulbs
+      const garland = new THREE.InstancedMesh(
+        new THREE.SphereGeometry(0.085, 8, 6),
+        new THREE.MeshStandardMaterial({ roughness: 0.95 }),
+        garlandPts.length,
+      );
+      garlandPts.forEach((pos, i) => {
+        dummy.position.copy(pos);
+        dummy.scale.setScalar(1);
+        dummy.rotation.set(0, 0, 0);
+        dummy.updateMatrix();
+        garland.setMatrixAt(i, dummy.matrix);
+        garland.setColorAt(i, new THREE.Color(i % 2 ? PINE : PINE_DARK));
+      });
+      garland.castShadow = false;
+      xmasGroup.add(garland);
+      [0, 1].forEach((parity) => {
+        const subset = bulbPts.filter((_, i) => i % 2 === parity);
+        const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        twinkleMats.push(mat);
+        const bulbs = new THREE.InstancedMesh(new THREE.SphereGeometry(0.066, 10, 8), mat, subset.length);
+        subset.forEach((b, i) => {
+          dummy.position.copy(b.pos);
+          dummy.scale.setScalar(1);
+          dummy.rotation.set(0, 0, 0);
+          dummy.updateMatrix();
+          bulbs.setMatrixAt(i, dummy.matrix);
+          bulbs.setColorAt(i, new THREE.Color(b.color));
+        });
+        bulbs.castShadow = false;
+        xmasGroup.add(bulbs);
+      });
+
+      // falling snow
+      const SNOW_COUNT = 750;
+      const snowPos = new Float32Array(SNOW_COUNT * 3);
+      const speeds = new Float32Array(SNOW_COUNT);
+      for (let i = 0; i < SNOW_COUNT; i++) {
+        snowPos[i * 3] = (Math.random() - 0.5) * 30;
+        snowPos[i * 3 + 1] = Math.random() * 17;
+        snowPos[i * 3 + 2] = -7 + Math.random() * 18;
+        speeds[i] = 0.55 + Math.random() * 0.9;
+      }
+      const snowGeo = new THREE.BufferGeometry();
+      snowGeo.setAttribute("position", new THREE.BufferAttribute(snowPos, 3));
+      const points = new THREE.Points(snowGeo, new THREE.PointsMaterial({
+        size: 0.16, map: starTex, transparent: true, opacity: 0.9,
+        depthWrite: false, color: 0xffffff,
+      }));
+      points.renderOrder = 8;
+      snowfall = { points, speeds };
+      xmasGroup.add(points);
+    }
+
     // ---------- characters ----------
     const workstationGroups: THREE.Group[] = [];
     const chars: CharState[] = stateRef.current.crew.map((input, i) => {
       const rig = makeCharacter(input.color, input.name);
+      const hat = makeSantaHat();
+      hat.visible = xmas;
+      rig.head.add(hat);
+      santaHats.push(hat);
       const area = WALK[input.name] ?? { x: [-3, 3] as [number, number], z: [0, 1.6] as [number, number], speed: 0.6 };
       const base = FLOOR_BASE[input.floor];
       const ws = WORKSTATIONS[input.name];
@@ -1871,7 +2453,12 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       camera.fov = aspect < 1 ? 47 : 39;
       camera.updateProjectionMatrix();
       const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-      fitDist = Math.max(8.35 / tanHalf, 10.4 / (tanHalf * aspect)); // building fills canvas, small margins
+      fitRecompute = () => {
+        fitDist = xmas
+          ? Math.max(9.55 / tanHalf, 11.3 / (tanHalf * aspect))
+          : Math.max(8.35 / tanHalf, 10.4 / (tanHalf * aspect)); // building fills canvas, small margins
+      };
+      fitRecompute();
     };
     resize();
     const ro = new ResizeObserver(resize);
@@ -2041,6 +2628,30 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       beaconMat.color.setHex(Math.sin(elapsed * 2.6) > 0.2 ? 0xff5a5f : 0x7a1f24);
       if (!reduced) coin.rotation.z = Math.sin(elapsed * 0.6) * 0.14;
 
+      // Christmas layer animation: twinkling bulbs, falling snow, BTC topper
+      if (xmasGroup.visible) {
+        if (!reduced) {
+          twinkleMats.forEach((m, i) => {
+            const v = 0.82 + 0.38 * Math.sin(elapsed * 3.1 + i * Math.PI);
+            m.color.setRGB(v, v, v);
+          });
+          if (treeCoin) treeCoin.rotation.z = Math.sin(elapsed * 0.6) * 0.14;
+          if (snowfall) {
+            const pos = snowfall.points.geometry.getAttribute("position") as THREE.BufferAttribute;
+            const arr = pos.array as Float32Array;
+            for (let i = 0; i < snowfall.speeds.length; i++) {
+              let y = (arr[i * 3 + 1] ?? 0) - (snowfall.speeds[i] ?? 0.8) * dt;
+              if (y < -0.2) y = 16.5 + Math.random() * 1.5;
+              arr[i * 3 + 1] = y;
+              arr[i * 3] = (arr[i * 3] ?? 0) + Math.sin(elapsed * 0.9 + i) * dt * 0.18;
+            }
+            pos.needsUpdate = true;
+          }
+        } else {
+          twinkleMats.forEach((m) => m.color.setRGB(1, 1, 1));
+        }
+      }
+
       // camera: follows the selected character (incl. elevator rides),
       // otherwise frames the chosen floor / whole building
       const sway = reduced || dragging ? 0 : Math.sin(elapsed * 0.22) * 0.035;
@@ -2054,7 +2665,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       // Desk focus uses the workstation's home floor height (seat.y), never the
       // character's current position — 快速检查 patrols 1F-3F, so pos.y would
       // yank the camera to whatever floor he is on instead of his desk.
-      const wantY = followChar ? followChar.pos.y + 0.95 : deskChar ? deskChar.seat.y + 0.85 : FLOOR_CENTER_Y[curFloor];
+      const wantY = followChar ? followChar.pos.y + 0.95 : deskChar ? deskChar.seat.y + 0.85 : curFloor === "all" && xmas ? 6.55 : FLOOR_CENTER_Y[curFloor];
       const wantZ = followChar ? followChar.pos.z : deskWs ? deskWs.z : 0;
       const k = Math.min(1, dt * (followChar ? 5 : deskWs ? 3.2 : 3.2));
       camDist += (wantDist - camDist) * k;
@@ -2144,6 +2755,7 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
       disposed = true;
       running = false;
       applyThemeRef.current = null;
+      applyChristmasRef.current = null;
       stateRef.current.onPatrolStatus?.(null);
       window.clearInterval(signTimer);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -2199,6 +2811,11 @@ export function Building3D({ day, crew, screen, floor, zoom, onSelect, onPatrolS
   useEffect(() => {
     applyThemeRef.current?.(day);
   }, [day]);
+
+  // 圣诞版 / 原版 switch: show/hide the decoration layer in place.
+  useEffect(() => {
+    applyChristmasRef.current?.(christmas);
+  }, [christmas]);
 
   // Repaint data screens in place when the snapshot changes.
   useEffect(() => {

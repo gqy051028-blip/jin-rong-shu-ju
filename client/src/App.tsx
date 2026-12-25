@@ -1115,6 +1115,16 @@ export function App() {
     return h >= 6 && h < 18;
   })());
   void minuteTick; // isDay (auto) re-evaluates each minute
+  // 圣诞版 / 原版外观切换：默认圣诞版，原版场景完整保留、一键换回。
+  const [christmas, setChristmas] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem("jin-rong-christmas");
+      return saved === null ? true : saved === "1";
+    } catch { return true; }
+  });
+  useEffect(() => {
+    try { window.localStorage.setItem("jin-rong-christmas", christmas ? "1" : "0"); } catch { /* private mode */ }
+  }, [christmas]);
   useEffect(() => {
     document.documentElement.dataset.theme = isDay ? "light" : "dark";
     try { window.localStorage.setItem("jin-rong-theme", themeMode); } catch { /* private mode */ }
@@ -1370,8 +1380,24 @@ export function App() {
             ))}
           </div>
           <div className="relative aspect-square min-w-0 flex-1 overflow-hidden rounded-2xl border border-[var(--panel-border)] bg-[var(--sky)] shadow-[0_18px_50px_rgba(0,0,0,0.55)] sm:aspect-[800/620]">
+            <div className="absolute left-2 top-2 z-30 flex items-center gap-0.5 rounded-full border border-[var(--rail-border)] bg-[var(--rail-bg)] p-0.5 shadow-[0_8px_32px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-md" role="group" aria-label="大楼外观">
+              {([["圣诞版", true], ["原版", false]] as const).map(([label, v]) => (
+                <button
+                  key={label}
+                  aria-label={`${label}外观`}
+                  aria-pressed={christmas === v}
+                  className={`min-h-0 rounded-full px-2.5 py-1 text-[11px] font-semibold leading-tight transition ${
+                    christmas === v
+                      ? "bg-[#c0392b]/95 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.5)]"
+                      : "bg-transparent text-[var(--rail-text)] hover:opacity-80"
+                  }`}
+                  onClick={() => setChristmas(v)}
+                >{label}</button>
+              ))}
+            </div>
             <Building3D
               day={isDay}
+              christmas={christmas}
               crew={crew3d}
               screen={screenData}
               floor={floor}
